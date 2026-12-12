@@ -1,10 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index.py" }
-  ],
   "functions": {
-    "api/index.py": {
+    "cafe_os/main.py": {
+      "includeFiles": "cafe_os/static/**",
+      "maxDuration": 60
+    },
+    "main.py": {
       "includeFiles": "cafe_os/static/**",
       "maxDuration": 60
     }
