@@ -128,9 +128,12 @@ def _ws_flow():
             error = ws.receive_json()
             assert error["type"] == "error"
 
-            ws.send_json({"type": "status_update", "kds_id": kds_id, "status": "completed"})
-            update = ws.receive_json()
-            assert update == {"type": "status_changed", "kds_id": kds_id, "status": "completed"}
+            # Status must walk dispatched -> acknowledged -> in_progress ->
+            # completed one step at a time (no skipping stages).
+            for step in ("acknowledged", "in_progress", "completed"):
+                ws.send_json({"type": "status_update", "kds_id": kds_id, "status": step})
+                update = ws.receive_json()
+                assert update == {"type": "status_changed", "kds_id": kds_id, "status": step}
 
         resp = client.get("/api/v1/kds/orders")
         assert all(o["kds_id"] != kds_id for o in resp.json())

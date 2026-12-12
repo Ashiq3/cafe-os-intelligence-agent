@@ -1,0 +1,11 @@
+.git
+.venv
+__pycache__
+*.db
+*.sqlite
+*.db-shm
+*.db-wal
+.env
+.deploy
+.pytest_cache
+.kilo

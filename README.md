@@ -222,6 +222,14 @@ Other useful addresses:
 Ticket status goes: `dispatched` → `acknowledged` → `in_progress` →
 `completed`. Every update is sent to all connected kitchen screens.
 
+No WebSocket (e.g. on Vercel, see below)? Use the REST fallback instead:
+
+```bash
+curl -X PATCH "http://127.0.0.1:8000/api/v1/kds/orders/<ticket-id>?status=in_progress"
+```
+
+The dashboard does this automatically when its WebSocket is closed.
+
 ---
 
 ## Reports
@@ -272,25 +280,50 @@ First push this repo to GitHub. Then pick **one** way:
 
 **Render:** [render.com](https://render.com) → sign up → **New + → Web
 Service** → connect this repo → Render reads `render.yaml` automatically →
-**Create Web Service**. Your address will look like
+**Create Web Service**. It will ask you to type the `API_KEY` value (that is
+on purpose — the key is never stored in the repo), and it creates a small
+persistent disk (`cafe-data`, mounted at `/var/data`) with
+`DB_PATH=/var/data/cafe_os.db`. Your address will look like
 `https://<your-service>.onrender.com`.
 
 **Railway:** [railway.app](https://railway.app) → sign up → **New Project →
 Deploy from GitHub repo** → select this repo → Railway reads
-`railway.json` automatically. Your address will look like
-`https://<your-service>.up.railway.app`.
+`railway.json` automatically. Then, in your project's **Variables** settings,
+set `API_KEY` — and add a **Volume** with its mount path in
+`DB_PATH` (for example volume at `/var/data`, `DB_PATH=/var/data/cafe_os.db`).
+Your address will look like `https://<your-service>.up.railway.app`.
 
 **Vercel:** the root `main.py` file re-exports the app, so Vercel's Python
-detection works with no extra setup.
+detection works with no extra setup — but read the warning below first, and
+set `API_KEY` in the project's **Environment Variables** settings if the site
+is public.
 
-Remember: on the hosting site, set `API_KEY` in its environment settings if
-the site is public.
+Genuinely, **set `API_KEY` on the hosting platform** (Render env vars /
+Railway Variables / Vercel Environment Variables / `docker run -e API_KEY=...`)
+whenever the site is public — an empty key means anyone can call the API.
+On your own computer for a demo, leave it empty.
+
+> **Warning — your data only survives a restart if the database file is on
+> persistent storage.** The app keeps everything (orders, stock, shifts) in
+> one SQLite file.
+>
+> - **Render:** covered by the disk in `render.yaml` above.
+> - **Railway:** only if you added the Volume + `DB_PATH` described above.
+> - **Docker:** mount a volume, e.g.
+>   `docker run -p 8000:8000 -e DB_PATH=/var/data/cafe_os.db -v cafe-data:/var/data cafe-os`.
+> - **Vercel:** **no persistent storage** — the database lives in `/tmp` and
+>   is wiped whenever the server restarts or goes idle. Treat Vercel as an
+>   ephemeral demo only. Also, the live kitchen WebSocket does not work
+>   serverless there; use the REST fallback
+>   `PATCH /api/v1/kds/orders/{id}?status=...` instead (see the kitchen
+>   screen section above).
 
 ### Docker (any server)
 
 ```bash
 docker build -t cafe-os .
 docker run -p 8000:8000 cafe-os
+# public use: docker run -p 8000:8000 -e API_KEY=<your-secret-long-key> cafe-os
 ```
 
 ### Temporary public address, no account (advanced)
@@ -333,7 +366,7 @@ cafe-os-intelligence-agent/
 ├── tests/             ← automatic checks (run: python -m pytest tests/ -v)
 ├── main.py            ← root shortcut for Vercel (points to cafe_os.main)
 ├── pyproject.toml     ← project settings and package list
-├── requirements.txt   ← same package list, for simple installs
+├── requirements.txt   ← runtime packages only (same list as pyproject's dependencies); test tools (pytest, httpx) live in pyproject's [dev] extra, used by `pip install -e ".[dev]"`
 ├── .env.example       ← example settings (copy to .env, never share secrets)
 ├── Dockerfile / render.yaml / railway.json / vercel.json  ← hosting files
 └── README.md          ← you are here
@@ -369,4 +402,4 @@ SQLite (via aiosqlite) · Pydantic · optional OpenRouter AI for typed orders.
 
 ## License
 
-See the repository's license file, if present.
+MIT — see the `LICENSE` file in the repository root.

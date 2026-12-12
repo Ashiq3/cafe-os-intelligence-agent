@@ -6,6 +6,14 @@ services:
     buildCommand: pip install -r requirements.txt && pip install -e .
     startCommand: uvicorn cafe_os.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
+    disk:
+      name: cafe-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.7
+      - key: API_KEY
+        sync: false
+      - key: DB_PATH
+        value: /var/data/cafe_os.db

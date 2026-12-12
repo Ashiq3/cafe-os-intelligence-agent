@@ -292,9 +292,9 @@
       </div>
       <div class="card">
         <div class="card-title">Record Waste</div>
-        <div class="form-group"><label>Ingredient ID</label><input id="wasteIngId" value="milk-001" /></div>
+        <div class="form-group"><label>Ingredient ID</label><input id="wasteIngId" value="ing-001" /></div>
         <div class="form-group"><label>Quantity</label><input id="wasteQty" type="number" value="0.5" /></div>
-        <div class="form-group"><label>Unit</label><input id="wasteUnit" value="L" /></div>
+        <div class="form-group"><label>Unit</label><input id="wasteUnit" value="ml" /></div>
         <div class="form-group"><label>Reason</label><input id="wasteReason" value="spoilage" /></div>
         <button onclick="recordWaste()">Record</button>
         <pre id="wasteRecordResult" style="white-space:pre-wrap;font-size:12px;color:var(--muted);margin-top:8px;"></pre>
@@ -368,7 +368,7 @@
         <tr><td>Valid items (latte-001, etc.)</td><td>Order created, total calculated, KDS dispatched, inventory deducted</td></tr>
         <tr><td>Invalid menu item ID (e.g. "ashiqe-001")</td><td>400 error: "Menu item not found" — order rolled back</td></tr>
         <tr><td>Empty items array</td><td>400 validation error — at least 1 item required</td></tr>
-        <tr><td>Modifier "oat milk" in items</td><td>Oat milk ingredient deducted instead of regular milk, +$0.50 price delta</td></tr>
+        <tr><td>Modifier "oat milk" in items</td><td>The BOM's whole milk is deducted as usual, plus the oat milk modifier ingredient is deducted as well (in addition to — not instead of — whole milk), +$0.50 price delta</td></tr>
         <tr><td>Special instructions "extra shot"</td><td>Modifier keyword auto-extracted, extra espresso shot added, +$0.75</td></tr>
         <tr><td>Customer with 150 points (cust-001)</td><td>10% loyalty discount applied automatically</td></tr>
         <tr><td>Customer with 50 points (cust-002)</td><td>No discount (needs 100+ points)</td></tr>
@@ -472,7 +472,7 @@
 
     <div class="card">
       <div class="card-title">⚙️ Settings</div>
-      <p style="color:var(--muted);font-size:13px;margin-bottom:12px;">Configure API base URL and API key. Stored in browser localStorage. API key is sent as X-API-Key header on all /api/v1 calls.</p>
+      <p style="color:var(--muted);font-size:13px;margin-bottom:12px;">Configure API base URL and API key. The API key is stored only in sessionStorage (this tab, cleared when the tab closes) — never in localStorage. API key is sent as X-API-Key header on all /api/v1 calls.</p>
       <table><thead><tr><th>Situation</th><th>Result</th></tr></thead><tbody>
         <tr><td>Auth enabled (API_KEY set on server)</td><td>Must enter key here or all /api/v1 calls return 401</td></tr>
         <tr><td>Auth disabled (no API_KEY)</td><td>Leave empty — all calls work without key</td></tr>
@@ -497,8 +497,17 @@
 <script>
 const DEFAULT_BASE = window.location.origin;
 let API_BASE = localStorage.getItem('cafeos_base') || DEFAULT_BASE;
-let API_KEY = localStorage.getItem('cafeos_key') || '';
+// API key lives only in sessionStorage (this tab, cleared on close) —
+// never persist it in localStorage; drop any leftover from older versions.
+localStorage.removeItem('cafeos_key');
+let API_KEY = sessionStorage.getItem('cafeos_key') || '';
 let ws = null;
+
+// HTML-escape any value before interpolating it into innerHTML.
+function esc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
 
 // Init
 document.getElementById('baseUrl').value = API_BASE;
@@ -530,7 +539,8 @@ function toast(msg, type = 'success') {
 
 function saveApiKey() {
   API_KEY = document.getElementById('apiKeyInput').value;
-  localStorage.setItem('cafeos_key', API_KEY);
+  sessionStorage.setItem('cafeos_key', API_KEY);
+  localStorage.removeItem('cafeos_key');
   toast('API key saved');
   loadAll();
 }
@@ -539,7 +549,8 @@ function saveSettings() {
   API_BASE = document.getElementById('baseUrl').value;
   API_KEY = document.getElementById('settingsApiKey').value;
   localStorage.setItem('cafeos_base', API_BASE);
-  localStorage.setItem('cafeos_key', API_KEY);
+  sessionStorage.setItem('cafeos_key', API_KEY);
+  localStorage.removeItem('cafeos_key');
   document.getElementById('apiKeyInput').value = API_KEY;
   toast('Settings saved');
   loadAll();
@@ -573,7 +584,7 @@ async function loadDashboard() {
     document.getElementById('statLowStock').textContent = ls.length;
     const el = document.getElementById('lowStockList');
     if (ls.length === 0) el.innerHTML = '<div class="empty">All stocked up</div>';
-    else el.innerHTML = ls.map(i => `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${i.name}</b> — ${i.current_stock} ${i.unit} (threshold: ${i.reorder_threshold})</div>`).join('');
+    else el.innerHTML = ls.map(i => `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${esc(i.name)}</b> — ${esc(i.current_stock)} ${esc(i.unit)} (threshold: ${esc(i.reorder_threshold)})</div>`).join('');
   } catch(e) { document.getElementById('statLowStock').textContent = '?'; }
   try {
     const kds = await api('/api/v1/kds/orders');
@@ -587,7 +598,7 @@ async function loadDashboard() {
     const orders = await api('/api/v1/orders?limit=5');
     const el = document.getElementById('recentOrders');
     if (!orders.length) el.innerHTML = '<div class="empty">No orders yet</div>';
-    else el.innerHTML = orders.map(o => `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${o.counter_number}</b> · $${Number(o.total).toFixed(2)} · ${o.payment_status} · KDS: ${o.kds_status}</div>`).join('');
+    else el.innerHTML = orders.map(o => `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${esc(o.counter_number)}</b> · $${esc(Number(o.total).toFixed(2))} · ${esc(o.payment_status)} · KDS: ${esc(o.kds_status)}</div>`).join('');
   } catch(e) {}
 }
 
@@ -614,11 +625,11 @@ async function createOrder() {
 
 async function createDemoOrder() {
   const demos = [
-    { counter: 'C1', table: 'T1', items: [{menu_item_id:'latte-001', quantity:2, modifiers:['oat-milk'], special_instructions:'extra shot'}] },
+    { counter: 'C1', table: 'T1', items: [{menu_item_id:'latte-001', quantity:2, modifiers:['oat milk'], special_instructions:'extra shot'}] },
     { counter: 'C2', table: 'T3', items: [{menu_item_id:'cappuccino-001', quantity:1, modifiers:[], special_instructions:'no whip'}, {menu_item_id:'espresso-001', quantity:2, modifiers:['extra shot'], special_instructions:''}] },
     { counter: 'C3', table: null, items: [{menu_item_id:'latte-001', quantity:1, modifiers:[], special_instructions:''}, {menu_item_id:'muffin-001', quantity:2, modifiers:[], special_instructions:'warm'}] },
     { counter: 'C1', table: 'T2', items: [{menu_item_id:'espresso-001', quantity:3, modifiers:[], special_instructions:''}, {menu_item_id:'cappuccino-001', quantity:1, modifiers:['oat milk'], special_instructions:''}] },
-    { counter: 'C4', table: 'T5', items: [{menu_item_id:'muffin-001', quantity:1, modifiers:[], special_instructions:''}, {menu_item_id:'latte-001', quantity:1, modifiers:['oat-milk','extra shot'], special_instructions:'decaf'}] },
+    { counter: 'C4', table: 'T5', items: [{menu_item_id:'muffin-001', quantity:1, modifiers:[], special_instructions:''}, {menu_item_id:'latte-001', quantity:1, modifiers:['oat milk','extra shot'], special_instructions:'decaf'}] },
   ];
   const d = demos[Math.floor(Math.random() * demos.length)];
   document.getElementById('orderCounter').value = d.counter;
@@ -652,21 +663,19 @@ async function loadKDS() {
     const board = document.getElementById('kdsBoard');
     if (!orders || orders.length === 0) { board.innerHTML = '<div class="empty">No active tickets</div>'; return; }
     board.innerHTML = orders.map(o => `
-      <div class="kds-ticket ${o.status}">
+      <div class="kds-ticket ${esc(o.status)}">
         <div class="kds-header">
-          <strong>${o.order_id?.slice(-8) || o.kds_id?.slice(-8)}</strong>
-          <span class="badge badge-${o.status === 'completed' ? 'green' : o.status === 'in_progress' ? 'purple' : o.status === 'acknowledged' ? 'blue' : 'yellow'}">${o.status}</span>
+          <strong>${esc(o.order_id?.slice(-8) || o.kds_id?.slice(-8))}</strong>
+          <span class="badge badge-${o.status === 'completed' ? 'green' : o.status === 'in_progress' ? 'purple' : o.status === 'acknowledged' ? 'blue' : 'yellow'}">${esc(o.status)}</span>
         </div>
-        <div class="kds-id">${o.kds_id} · ${o.dispatched_at || ''}</div>
-        <ul class="kds-items">${(o.items || []).map(i => `<li>• ${i.quantity}× ${i.name || i.menu_item_id} ${i.modifiers?.length ? '(' + i.modifiers.join(', ') + ')' : ''}</li>`).join('')}</ul>
+        <div class="kds-id">${esc(o.kds_id)} · ${esc(o.dispatched_at || '')}</div>
+        <ul class="kds-items">${(o.items || []).map(i => `<li>• ${esc(i.quantity)}× ${esc(i.name || i.menu_item_id)} ${i.modifiers?.length ? '(' + esc(i.modifiers.join(', ')) + ')' : ''}</li>`).join('')}</ul>
         <div class="kds-actions">
-          ${o.status !== 'acknowledged' ? `<button class="secondary" onclick="updateKDS('${o.kds_id}','acknowledged')">Ack</button>` : ''}
-          ${o.status !== 'in_progress' ? `<button class="secondary" onclick="updateKDS('${o.kds_id}','in_progress')">Start</button>` : ''}
-          ${o.status !== 'completed' ? `<button onclick="updateKDS('${o.kds_id}','completed')">Done</button>` : ''}
+          ${o.status === 'acknowledged' ? `<button class="secondary" data-kds-id="${esc(o.kds_id)}" data-kds-status="in_progress">Start</button>` : o.status === 'in_progress' ? `<button data-kds-id="${esc(o.kds_id)}" data-kds-status="completed">Done</button>` : o.status === 'completed' ? '' : `<button class="secondary" data-kds-id="${esc(o.kds_id)}" data-kds-status="acknowledged">Ack</button>`}
         </div>
       </div>
     `).join('');
-  } catch(e) { document.getElementById('kdsBoard').innerHTML = '<div class="empty">Error: ' + e.message + '</div>'; }
+  } catch(e) { document.getElementById('kdsBoard').innerHTML = '<div class="empty">Error: ' + esc(e.message) + '</div>'; }
 }
 
 async function updateKDS(kdsId, status) {
@@ -678,14 +687,22 @@ async function updateKDS(kdsId, status) {
   setTimeout(loadKDS, 500);
 }
 
+// KDS action buttons: delegated listener reading data-* attributes
+// (no inline onclick with interpolated ids).
+document.getElementById('kdsBoard').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-kds-id]');
+  if (!btn) return;
+  updateKDS(btn.dataset.kdsId, btn.dataset.kdsStatus);
+});
+
 // Menu
 async function loadMenu() {
   try {
     const items = await api('/api/v1/menu');
     document.getElementById('menuTable').innerHTML = items.map(m => `
-      <tr><td>${m.id}</td><td>${m.name}</td><td>${m.category}</td><td>$${m.selling_price.toFixed(2)}</td><td>$${m.packaging_cost.toFixed(2)}</td><td>${m.active ? '✅' : '❌'}</td></tr>
+      <tr><td>${esc(m.id)}</td><td>${esc(m.name)}</td><td>${esc(m.category)}</td><td>$${esc(Number(m.selling_price).toFixed(2))}</td><td>$${esc(Number(m.packaging_cost).toFixed(2))}</td><td>${m.active ? '✅' : '❌'}</td></tr>
     `).join('');
-  } catch(e) { document.getElementById('menuTable').innerHTML = '<tr><td colspan="6" class="empty">Error: ' + e.message + '</td></tr>'; }
+  } catch(e) { document.getElementById('menuTable').innerHTML = '<tr><td colspan="6" class="empty">Error: ' + esc(e.message) + '</td></tr>'; }
 }
 
 // Inventory
@@ -694,8 +711,8 @@ async function loadInventory() {
     const items = await api('/api/v1/inventory/low-stock');
     const el = document.getElementById('inventoryTable');
     if (!items || items.length === 0) { el.innerHTML = '<tr><td colspan="5" class="empty">All stocked up</td></tr>'; return; }
-    el.innerHTML = items.map(i => `<tr><td>${i.id}</td><td>${i.name}</td><td>${i.unit}</td><td>${i.current_stock}</td><td>${i.reorder_threshold}</td></tr>`).join('');
-  } catch(e) { document.getElementById('inventoryTable').innerHTML = '<tr><td colspan="5" class="empty">Error: ' + e.message + '</td></tr>'; }
+    el.innerHTML = items.map(i => `<tr><td>${esc(i.id)}</td><td>${esc(i.name)}</td><td>${esc(i.unit)}</td><td>${esc(i.current_stock)}</td><td>${esc(i.reorder_threshold)}</td></tr>`).join('');
+  } catch(e) { document.getElementById('inventoryTable').innerHTML = '<tr><td colspan="5" class="empty">Error: ' + esc(e.message) + '</td></tr>'; }
 }
 
 // Shifts
@@ -713,9 +730,9 @@ async function loadShifts() {
   try {
     const shifts = await api('/api/v1/shifts');
     document.getElementById('shiftsTable').innerHTML = (shifts || []).map(s => `
-      <tr><td>${s.id}</td><td>${s.cashier_id}</td><td><span class="badge badge-${s.status === 'open' ? 'green' : 'blue'}">${s.status}</span></td><td>$${s.expected_cash?.toFixed(2) || '0.00'}</td><td>${s.started_at?.slice(0,16) || ''}</td></tr>
+      <tr><td>${esc(s.id)}</td><td>${esc(s.cashier_id)}</td><td><span class="badge badge-${s.status === 'open' ? 'green' : 'blue'}">${esc(s.status)}</span></td><td>$${esc(s.expected_cash != null ? Number(s.expected_cash).toFixed(2) : '0.00')}</td><td>${esc(s.started_at?.slice(0,16) || '')}</td></tr>
     `).join('');
-  } catch(e) { document.getElementById('shiftsTable').innerHTML = '<tr><td colspan="5" class="empty">Error: ' + e.message + '</td></tr>'; }
+  } catch(e) { document.getElementById('shiftsTable').innerHTML = '<tr><td colspan="5" class="empty">Error: ' + esc(e.message) + '</td></tr>'; }
 }
 async function reconcileShift() {
   try {
@@ -841,11 +858,11 @@ function renderWorkflow() {
     const cls = i < wfIndex ? 'done' : i === wfIndex ? 'active' : '';
     const showCls = i <= wfIndex ? 'show' : '';
     html += `<div class="wf-step ${cls} ${showCls}" id="wfStep${i}">
-      <div class="wf-icon">${step.icon}</div>
+      <div class="wf-icon">${esc(step.icon)}</div>
       <div class="wf-text">
-        <div class="wf-title">${step.title}</div>
-        <div class="wf-desc">${step.desc}</div>
-        ${step.result ? `<div style="font-size:11px;color:var(--accent);margin-top:4px;font-family:monospace;">${step.result}</div>` : ''}
+        <div class="wf-title">${esc(step.title)}</div>
+        <div class="wf-desc">${esc(step.desc)}</div>
+        ${step.result ? `<div style="font-size:11px;color:var(--accent);margin-top:4px;font-family:monospace;">${esc(step.result)}</div>` : ''}
       </div>
     </div>`;
     if (i < wfSteps.length - 1) {

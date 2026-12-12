@@ -331,7 +331,8 @@ async def test_reconcile_shift_invalid(client: AsyncClient):
         "/api/v1/shifts/nonexistent-shift/reconcile",
         json={"actual_cash": 100.00},
     )
-    assert resp.status_code == 400
+    # Not-found shift is a 404 (LookupError), not a generic 400.
+    assert resp.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -831,4 +832,5 @@ async def test_patch_kds_order_status_rest(client: AsyncClient):
     assert bad.status_code == 400
 
     missing = await client.patch("/api/v1/kds/orders/kds-nope", params={"status": "acknowledged"})
-    assert missing.status_code == 400
+    # Not-found KDS ticket is a 404 (LookupError), not a generic 400.
+    assert missing.status_code == 404

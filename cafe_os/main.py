@@ -7,11 +7,13 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import date as _date_type
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from pydantic import BaseModel, Field
@@ -19,9 +21,10 @@ from pydantic import BaseModel, Field
 import cafe_os.db as db
 from cafe_os import kds_bus
 from cafe_os.db import db_lifespan, get_connection
-from cafe_os.graph import OPENROUTER_API_KEY, run_order, set_checkpointer
+from cafe_os.graph import OPENROUTER_API_KEY, OrderItemIn, run_order, set_checkpointer
 from cafe_os.tools import (
     delete_order,
+    new_order_id,
     get_branch_comparison,
     get_branches,
     get_branch_sales,
@@ -39,12 +42,16 @@ from cafe_os.tools import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 # ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _warn_api_key_configuration()
     async with db_lifespan(app):
         # Persist LangGraph order state to SQLite so it survives restarts.
         async with AsyncSqliteSaver.from_conn_string(db.DB_PATH) as checkpointer:
@@ -63,6 +70,13 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Log server-side, return a generic 500 (never leak ``str(exc)``)."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 # ---------------------------------------------------------------------------
@@ -94,20 +108,72 @@ def _extract_key(request: Request) -> Optional[str]:
     return request.headers.get(API_KEY_HEADER) or request.query_params.get("api_key")
 
 
+_PLATFORM_ENV_MARKERS = ("RENDER", "RAILWAY_ENVIRONMENT", "VERCEL")
+
+
+def _warn_api_key_configuration() -> None:
+    """Loudly warn (never fail startup) about unsafe API-key config.
+
+    Missing key on a deployed platform means the data API is wide open;
+    a very short key is easily brute-forced.
+    """
+    key = _configured_api_key()
+    if not key:
+        deployed_on = [m for m in _PLATFORM_ENV_MARKERS if os.environ.get(m)]
+        if deployed_on:
+            logger.warning(
+                "API_KEY is NOT set but a deployment platform marker is present "
+                "(%s): API authentication is DISABLED on this deployment. "
+                "Set a strong API_KEY (>= 16 chars) immediately.",
+                ", ".join(deployed_on),
+            )
+    elif len(key) < 16:
+        logger.warning(
+            "API_KEY is set but shorter than 16 characters (%d): use a "
+            "longer, random API key.",
+            len(key),
+        )
+
+
+_warn_api_key_configuration()
+
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+@app.middleware("http")
+async def security_headers_guard(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers[name] = value
+    return response
+
+
 @app.middleware("http")
 async def api_key_guard(request: Request, call_next):
-    """Reject unauthenticated calls to the data API when API_KEY is set."""
-    # Serverless runtimes (Vercel) may not run the lifespan startup hook:
-    # lazily initialise the DB on first request. Idempotent after that.
-    if not getattr(request.app.state, "_db_ready", False):
-        await db.init_db()
-        await db.seed_sample_data()
-        request.app.state._db_ready = True
-    if request.url.path.startswith("/api/v1") and not _key_matches(_extract_key(request)):
+    """Reject unauthenticated calls to the data API when API_KEY is set.
+
+    Ordering matters for cold starts:
+    - /healthz (liveness) answers immediately WITHOUT touching the DB.
+    - /api/v1 auth failure returns 401 BEFORE any DB initialisation.
+    - Only then do we lazily initialise the DB (lock-guarded, setting the
+      same ``_db_ready`` flag the lifespan path sets) for serverless
+      runtimes that may not run the lifespan hook.
+    """
+    path = request.url.path
+    if path == "/healthz":
+        return await call_next(request)
+    if path.startswith("/api/v1") and not _key_matches(_extract_key(request)):
         return JSONResponse(
             status_code=401,
             content={"detail": f"Missing or invalid API key — send it as the {API_KEY_HEADER} header"},
+            headers=SECURITY_HEADERS,
         )
+    await db.ensure_initialized(request.app)
     return await call_next(request)
 
 
@@ -137,19 +203,16 @@ async def index():
 # Schemas
 # ---------------------------------------------------------------------------
 
-class OrderItemIn(BaseModel):
-    menu_item_id: str = Field(..., alias="menu_item_id")
-    quantity: int = Field(..., ge=1)
-    modifiers: List[str] = Field(default_factory=list)
-    special_instructions: str = Field(default="")
-
+# OrderItemIn is defined in cafe_os.graph (shared with LLM-output
+# validation) and re-exported here: quantity 1..1000, <=20 modifiers
+# (<=64 chars each), special_instructions <=500 chars.
 
 class OrderIn(BaseModel):
-    counter_number: str
-    table_number: Optional[str] = None
-    customer_id: Optional[str] = None
-    items: List[OrderItemIn] = Field(default_factory=list)
-    payment_method: Optional[str] = None
+    counter_number: str = Field(..., max_length=64)
+    table_number: Optional[str] = Field(default=None, max_length=64)
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+    items: List[OrderItemIn] = Field(default_factory=list, max_length=100)
+    payment_method: Optional[str] = Field(default=None, max_length=64)
     raw_order_text: Optional[str] = None
 
 
@@ -207,7 +270,7 @@ class ReconcileShiftOut(BaseModel):
 
 
 class OpenShiftIn(BaseModel):
-    cashier_id: str
+    cashier_id: str = Field(..., max_length=64)
     opening_cash: float = Field(default=0, ge=0)
 
 
@@ -242,11 +305,11 @@ class MenuEngineeringOut(BaseModel):
 
 
 class WasteRecordIn(BaseModel):
-    ingredient_id: str
-    quantity: float = Field(..., ge=0)
-    unit: str
-    reason: str
-    recorded_by: str
+    ingredient_id: str = Field(..., max_length=64)
+    quantity: float = Field(..., gt=0)
+    unit: str = Field(..., max_length=32)
+    reason: str = Field(..., max_length=500)
+    recorded_by: str = Field(..., max_length=64)
 
 
 class WasteRecordOut(BaseModel):
@@ -298,8 +361,8 @@ class KdsOrderOut(BaseModel):
 
 
 class PayOrderIn(BaseModel):
-    payment_method: str
-    shift_id: Optional[str] = None
+    payment_method: str = Field(..., max_length=64)
+    shift_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class PaymentOut(BaseModel):
@@ -324,6 +387,10 @@ async def create_order_endpoint(payload: OrderIn):
     partially-created order row and returns 400 instead of a 500.
     """
     order_payload = payload.model_dump(by_alias=False)
+    # Mint the order_id up-front so a partial order can be cleaned up even
+    # if run_order raises instead of returning an error result.
+    generated_order_id = new_order_id()
+    order_payload["order_id"] = generated_order_id
     use_llm = bool(payload.raw_order_text and not payload.items)
     if not payload.items and not payload.raw_order_text:
         raise HTTPException(status_code=400, detail="items or raw_order_text is required")
@@ -332,7 +399,15 @@ async def create_order_endpoint(payload: OrderIn):
             status_code=400,
             detail="raw_order_text ordering requires OPENROUTER_API_KEY; send structured items instead",
         )
-    result = await run_order(order_payload, use_llm=use_llm)
+    try:
+        result = await run_order(order_payload, use_llm=use_llm)
+    except Exception:
+        logger.exception("run_order raised for order %s; cleaning up partial order", generated_order_id)
+        try:
+            await delete_order(generated_order_id)
+        except Exception:
+            logger.exception("Failed to clean up partial order %s", generated_order_id)
+        raise HTTPException(status_code=500, detail="Internal server error")
     if result.get("error"):
         if result.get("order_id"):
             await delete_order(result["order_id"])
@@ -449,11 +524,15 @@ async def full_demo_endpoint():
 
         results["orders"].append({"order_id": order_id, "total": result["total"], "kds_id": kds_id})
 
-    # 3. Update KDS statuses (various states)
+    # 3. Update KDS statuses (various states). Transitions must walk
+    # dispatched -> acknowledged -> in_progress -> completed one step at a
+    # time, so jump straight to each target via its intermediate steps.
     statuses = ["acknowledged", "in_progress", "completed", "acknowledged", "in_progress", "dispatched"]
+    kds_flow = ["dispatched", "acknowledged", "in_progress", "completed"]
     for kds_id, status in zip(kds_ids, statuses):
         if status != "dispatched":
-            await update_kds_status(kds_id, status)
+            for step in kds_flow[1:kds_flow.index(status) + 1]:
+                await update_kds_status(kds_id, step)
             results["kds_updates"].append({"kds_id": kds_id, "status": status})
 
     # 4. Pay orders (first 4)
@@ -556,7 +635,7 @@ async def _order_to_out(order_row) -> OrderOut:
 
     async with get_connection() as db:
         cursor = await db.execute(
-            "SELECT id FROM inventory WHERE current_stock <= reorder_threshold ORDER BY id"
+            "SELECT id FROM inventory WHERE current_stock < reorder_threshold ORDER BY id"
         )
         inventory_alerts = [f"Low stock: {r['id']}" for r in await cursor.fetchall()]
 
@@ -627,10 +706,11 @@ async def list_menu():
 
 @app.get("/api/v1/inventory/low-stock", response_model=List[LowStockOut])
 async def low_stock():
-    """List inventory items at or below reorder threshold."""
+    """List inventory items below reorder threshold (strictly <, matching
+    the deduct_inventory alert semantics)."""
     async with get_connection() as db:
         cursor = await db.execute(
-            "SELECT id, name, unit, current_stock, reorder_threshold FROM inventory WHERE current_stock <= reorder_threshold"
+            "SELECT id, name, unit, current_stock, reorder_threshold FROM inventory WHERE current_stock < reorder_threshold"
         )
         rows = await cursor.fetchall()
 
@@ -671,7 +751,8 @@ async def get_customer(customer_id: str):
     except Exception as exc:
         if "no such table" in str(exc).lower():
             raise HTTPException(status_code=404, detail="CRM not initialized")
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.exception("Customer lookup failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.post("/api/v1/shifts", response_model=ShiftOut, status_code=201)
@@ -697,20 +778,30 @@ async def reconcile_shift_endpoint(shift_id: str, payload: ReconcileShiftIn):
     try:
         result = await reconcile_shift(shift_id, payload.actual_cash)
         return ReconcileShiftOut(**result)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Shift reconciliation failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/reports/daily-sales/{date}", response_model=DailySalesOut)
-async def daily_sales_report_endpoint(date: str):
-    """Get daily sales report for a given date (YYYY-MM-DD)."""
+async def daily_sales_report_endpoint(date: _date_type):
+    """Get daily sales report for a given date (YYYY-MM-DD).
+
+    The typed ``date`` parameter makes FastAPI reject bogus dates with
+    422 before the handler (and any DB write) runs.
+    """
     try:
-        result = await get_daily_sales_report(date)
+        result = await get_daily_sales_report(date.isoformat())
         return DailySalesOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Daily sales report failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/reports/menu-engineering", response_model=MenuEngineeringOut)
@@ -719,8 +810,9 @@ async def menu_engineering_endpoint():
     try:
         result = await get_menu_engineering()
         return MenuEngineeringOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Menu engineering report failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.post("/api/v1/inventory/waste", response_model=WasteRecordOut)
@@ -737,8 +829,11 @@ async def record_waste_endpoint(payload: WasteRecordIn):
         return WasteRecordOut(**result)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Recording waste failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/reports/waste", response_model=WasteAnalyticsOut)
@@ -747,8 +842,9 @@ async def waste_analytics_endpoint(date: Optional[str] = None):
     try:
         result = await get_waste_analytics(date=date)
         return WasteAnalyticsOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Waste analytics failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/branches", response_model=List[BranchOut])
@@ -757,18 +853,20 @@ async def list_branches():
     try:
         result = await get_branches()
         return [BranchOut(**b) for b in result["branches"]]
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Listing branches failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/branches/{branch_id}/sales", response_model=BranchSalesOut)
-async def branch_sales(branch_id: str, days: int = 7):
+async def branch_sales(branch_id: str, days: int = Query(7, ge=1, le=90)):
     """Get sales for a specific branch over the last N days."""
     try:
         result = await get_branch_sales(branch_id, days=days)
         return BranchSalesOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Branch sales failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/branches/compare", response_model=BranchComparisonOut)
@@ -777,18 +875,20 @@ async def compare_branches():
     try:
         result = await get_branch_comparison()
         return BranchComparisonOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Branch comparison failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/reports/forecast", response_model=ForecastOut)
-async def forecast_endpoint(days: int = 7):
+async def forecast_endpoint(days: int = Query(7, ge=1, le=90)):
     """Get sales forecast for the next N days based on historical data."""
     try:
         result = await get_forecast(days=days)
         return ForecastOut(**result)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Forecast failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/api/v1/kds/orders", response_model=List[KdsOrderOut])
@@ -797,8 +897,9 @@ async def list_kds_orders(status: Optional[str] = None, include_completed: bool 
     try:
         result = await get_kds_orders(status=status, include_completed=include_completed)
         return [KdsOrderOut(**order) for order in result["orders"]]
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        logger.exception("Listing KDS orders failed")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.patch("/api/v1/kds/orders/{kds_id}")
@@ -806,6 +907,8 @@ async def patch_kds_order_status(kds_id: str, status: str):
     """REST fallback for clients/environments without WebSocket support."""
     try:
         return await update_kds_status(kds_id, status)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -826,36 +929,64 @@ async def kds_websocket(websocket: WebSocket):
         await websocket.close(code=1008)
         return
 
+    # Auth first, DB initialisation second (same rule as the HTTP guard);
+    # needed for serverless runtimes where the lifespan may not have run.
+    await db.ensure_initialized(websocket.app)
+
     await websocket.accept()
     queue = kds_bus.subscribe()
     sender: Optional[asyncio.Task] = None
+    # Serialise ALL outbound sends: the forwarder task and the receive loop
+    # (pong/error replies) must never call send_json concurrently.
+    send_lock = asyncio.Lock()
+
+    async def _send(payload) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
     try:
         backlog = await get_kds_orders()
-        await websocket.send_json({"type": "snapshot", "orders": backlog["orders"]})
+        await _send({"type": "snapshot", "orders": backlog["orders"]})
 
         async def _forward_events() -> None:
             while True:
                 event = await queue.get()
-                await websocket.send_json(event)
+                await _send(event)
 
         sender = asyncio.create_task(_forward_events())
 
         while True:
-            message = await websocket.receive_json()
+            try:
+                message = await websocket.receive_json()
+            except WebSocketDisconnect:
+                raise
+            except Exception:
+                # Malformed JSON etc.: reply per-message and stay connected
+                # instead of silently dying.
+                await _send({"type": "error", "detail": "Invalid message: expected a JSON object"})
+                continue
             if not isinstance(message, dict):
+                await _send({"type": "error", "detail": "Invalid message: expected a JSON object"})
                 continue
             msg_type = message.get("type")
             if msg_type == "status_update":
+                kds_id = message.get("kds_id")
+                status = message.get("status")
+                if not kds_id or not status:
+                    await _send({"type": "error", "detail": "status_update requires kds_id and status"})
+                    continue
                 try:
-                    await update_kds_status(str(message.get("kds_id")), str(message.get("status")))
-                except ValueError as exc:
-                    await websocket.send_json({"type": "error", "detail": str(exc)})
+                    await update_kds_status(str(kds_id), str(status))
+                except (LookupError, ValueError) as exc:
+                    await _send({"type": "error", "detail": str(exc)})
             elif msg_type == "ping":
-                await websocket.send_json({"type": "pong"})
+                await _send({"type": "pong"})
+            else:
+                await _send({"type": "error", "detail": f"Unknown message type: {msg_type!r}"})
     except WebSocketDisconnect:
         pass
     except Exception:
-        pass
+        logger.exception("KDS websocket failed")
     finally:
         if sender is not None:
             sender.cancel()

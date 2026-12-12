@@ -11,8 +11,44 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-async def create_order(counter_number: str, table_number: Optional[str] = None, customer_id: Optional[str] = None) -> Dict[str, Any]:
-    order_id = f"ord-{_now_iso().replace(':','').replace('.','').replace('+','')}-{uuid.uuid4().hex[:8]}"
+def new_order_id() -> str:
+    return f"ord-{_now_iso().replace(':','').replace('.','').replace('+','')}-{uuid.uuid4().hex[:8]}"
+
+
+async def _begin_immediate(conn) -> None:
+    """Start an IMMEDIATE transaction on a fresh connection (best effort).
+
+    aiosqlite's default isolation level opens an implicit transaction only
+    on DML, so issuing BEGIN IMMEDIATE as the first statement on a fresh
+    connection is safe and takes the write lock up-front, serialising
+    concurrent writers. Callers additionally use conditional UPDATEs, so
+    correctness does not depend on this succeeding.
+    """
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+    except Exception:
+        pass
+
+
+def canonicalize_modifier(value: Any) -> str:
+    """Canonical modifier form: casefolded, trimmed, whitespace-collapsed."""
+    return " ".join(str(value).casefold().split())
+
+
+def canonicalize_modifiers(values) -> List[str]:
+    """Canonicalise and de-duplicate modifier keywords, preserving order."""
+    seen = set()
+    result: List[str] = []
+    for value in values or []:
+        canonical = canonicalize_modifier(value)
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return result
+
+
+async def create_order(counter_number: str, table_number: Optional[str] = None, customer_id: Optional[str] = None, order_id: Optional[str] = None) -> Dict[str, Any]:
+    order_id = order_id or new_order_id()
     async with get_connection() as conn:
         await conn.execute(
             "INSERT INTO orders (id, counter_number, table_number, customer_id, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -35,6 +71,9 @@ async def add_order_item(order_id: str, menu_item_id: str, quantity: int, unit_p
 
 
 async def lookup_modifiers(keywords: List[str]) -> Dict[str, Any]:
+    # Canonicalise + de-duplicate so case/whitespace variants of the same
+    # modifier are charged (and deducted) exactly once.
+    keywords = canonicalize_modifiers(keywords)
     if not keywords:
         return {"matched": [], "unmatched": []}
     matched = []
@@ -49,7 +88,7 @@ async def lookup_modifiers(keywords: List[str]) -> Dict[str, Any]:
             if row:
                 matched.append({
                     "id": row["id"],
-                    "keyword": row["keyword"],
+                    "keyword": canonicalize_modifier(row["keyword"]),
                     "ingredient_id": row["ingredient_id"],
                     "unit_qty": Decimal(str(row["unit_qty"])),
                     "unit": row["unit"],
@@ -69,8 +108,10 @@ async def get_all_modifier_keywords() -> List[str]:
 
 async def extract_modifier_keywords(text: str) -> List[str]:
     keywords = await get_all_modifier_keywords()
-    text_lower = text.lower()
-    return [kw for kw in keywords if kw.lower() in text_lower]
+    text_folded = (text or "").casefold()
+    return canonicalize_modifiers(
+        [kw for kw in keywords if kw.casefold() in text_folded]
+    )
 
 
 async def calculate_totals(subtotal: Decimal, tax_rate: Decimal = Decimal("0.10"), discount: Decimal = Decimal("0")) -> Dict[str, Any]:
@@ -126,50 +167,74 @@ async def dispatch_kds(order_id: str) -> Dict[str, Any]:
 
 
 async def deduct_inventory(order_id: str) -> Dict[str, Any]:
-    async with get_connection() as conn:
-        cursor = await conn.execute(
-            "SELECT id, menu_item_id, quantity, modifiers_json FROM order_items WHERE order_id = ?",
-            (order_id,),
-        )
-        order_items = await cursor.fetchall()
-    if not order_items:
-        raise ValueError(f"No order items found for order_id: {order_id}")
+    """Deduct all BOM + modifier ingredients in ONE transaction.
+
+    Previously each ingredient was read/updated/committed on its own
+    connection, so a failure mid-way left partially deducted stock. Now a
+    single connection, a single BEGIN IMMEDIATE transaction, atomic
+    ``current_stock - delta`` decrements, and one commit at the end (any
+    failure rolls the whole deduction back).
+    """
+    alerts: List[str] = []
     ingredient_deltas: Dict[str, Decimal] = {}
-    for item in order_items:
-        async with get_connection() as conn:
+    async with get_connection() as conn:
+        try:
+            await _begin_immediate(conn)
             cursor = await conn.execute(
-                "SELECT ingredient_id, unit_qty FROM recipe_bom WHERE menu_item_id = ?",
-                (item["menu_item_id"],),
+                "SELECT id, menu_item_id, quantity, modifiers_json FROM order_items WHERE order_id = ?",
+                (order_id,),
             )
-            bom_rows = await cursor.fetchall()
-        for bom in bom_rows:
-            ing_id = bom["ingredient_id"]
-            ingredient_deltas[ing_id] = ingredient_deltas.get(ing_id, Decimal("0")) + Decimal(str(bom["unit_qty"])) * Decimal(str(item["quantity"]))
-        modifiers_list = json.loads(item["modifiers_json"] or "[]")
-        if modifiers_list:
-            modifier_results = await lookup_modifiers(modifiers_list)
-            for modifier in modifier_results["matched"]:
-                ing_id = modifier["ingredient_id"]
-                ingredient_deltas[ing_id] = ingredient_deltas.get(ing_id, Decimal("0")) + modifier["unit_qty"] * Decimal(str(item["quantity"]))
-    alerts = []
-    for ing_id, delta in ingredient_deltas.items():
-        async with get_connection() as conn:
-            cursor = await conn.execute(
-                "SELECT current_stock, reorder_threshold FROM inventory WHERE id = ?",
-                (ing_id,),
-            )
-            inv_row = await cursor.fetchone()
-        if not inv_row:
-            raise ValueError(f"Inventory item not found: {ing_id}")
-        new_stock = Decimal(str(inv_row["current_stock"])) - delta
-        async with get_connection() as conn:
-            await conn.execute(
-                "UPDATE inventory SET current_stock = ? WHERE id = ?",
-                (float(new_stock), ing_id),
-            )
+            order_items = await cursor.fetchall()
+            if not order_items:
+                raise ValueError(f"No order items found for order_id: {order_id}")
+
+            for item in order_items:
+                qty = Decimal(str(item["quantity"]))
+                cursor = await conn.execute(
+                    "SELECT ingredient_id, unit_qty FROM recipe_bom WHERE menu_item_id = ?",
+                    (item["menu_item_id"],),
+                )
+                for bom in await cursor.fetchall():
+                    ing_id = bom["ingredient_id"]
+                    ingredient_deltas[ing_id] = ingredient_deltas.get(ing_id, Decimal("0")) + Decimal(str(bom["unit_qty"])) * qty
+                # Canonical de-dupe: case/whitespace variants charged once.
+                for keyword in canonicalize_modifiers(json.loads(item["modifiers_json"] or "[]")):
+                    cursor = await conn.execute(
+                        "SELECT ingredient_id, unit_qty FROM modifiers WHERE lower(keyword) = lower(?)",
+                        (keyword,),
+                    )
+                    mod_row = await cursor.fetchone()
+                    if mod_row:
+                        ing_id = mod_row["ingredient_id"]
+                        ingredient_deltas[ing_id] = ingredient_deltas.get(ing_id, Decimal("0")) + Decimal(str(mod_row["unit_qty"])) * qty
+
+            for ing_id, delta in ingredient_deltas.items():
+                cursor = await conn.execute(
+                    "SELECT current_stock, reorder_threshold FROM inventory WHERE id = ?",
+                    (ing_id,),
+                )
+                inv_row = await cursor.fetchone()
+                if not inv_row:
+                    raise ValueError(f"Inventory item not found: {ing_id}")
+                cursor = await conn.execute(
+                    "UPDATE inventory SET current_stock = current_stock - ? WHERE id = ?",
+                    (float(delta), ing_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError(f"Inventory item not found: {ing_id}")
+                # Re-read on the same connection/transaction for the alert
+                # check (act on the post-decrement stock actually written).
+                cursor = await conn.execute(
+                    "SELECT current_stock, reorder_threshold FROM inventory WHERE id = ?",
+                    (ing_id,),
+                )
+                after = await cursor.fetchone()
+                if Decimal(str(after["current_stock"])) < Decimal(str(after["reorder_threshold"])):
+                    alerts.append(f"Low stock: {ing_id}")
             await conn.commit()
-        if new_stock < Decimal(str(inv_row["reorder_threshold"])):
-            alerts.append(f"Low stock: {ing_id}")
+        except Exception:
+            await conn.rollback()
+            raise
     return {
         "deltas": {k: float(v) for k, v in ingredient_deltas.items()},
         "alerts": alerts,
@@ -198,27 +263,42 @@ async def get_menu_item(menu_item_id: str) -> Dict[str, Any]:
 
 
 async def reconcile_shift(shift_id: str, actual_cash: float) -> Dict[str, Any]:
-    async with get_connection() as conn:
-        cursor = await conn.execute(
-            "SELECT id, cashier_id, started_at, expected_cash, status FROM shifts WHERE id = ?",
-            (shift_id,),
-        )
-        shift_row = await cursor.fetchone()
-    if not shift_row:
-        raise ValueError(f"Shift not found: {shift_id}")
-    if shift_row["status"] != "open":
-        raise ValueError(f"Shift {shift_id} is already closed")
-
-    expected_cash = Decimal(str(shift_row["expected_cash"] or 0))
+    expected_cash = Decimal("0")
     actual_cash_dec = Decimal(str(actual_cash))
-    cash_difference = (actual_cash_dec - expected_cash).quantize(Decimal("0.01"))
-
+    cash_difference = Decimal("0")
     async with get_connection() as conn:
-        await conn.execute(
-            "UPDATE shifts SET actual_cash = ?, cash_difference = ?, ended_at = ?, status = 'closed' WHERE id = ?",
-            (float(actual_cash_dec), float(cash_difference), _now_iso(), shift_id),
-        )
-        await conn.commit()
+        try:
+            await _begin_immediate(conn)
+            cursor = await conn.execute(
+                "SELECT id, cashier_id, started_at, expected_cash, status FROM shifts WHERE id = ?",
+                (shift_id,),
+            )
+            shift_row = await cursor.fetchone()
+            if not shift_row:
+                raise LookupError(f"Shift not found: {shift_id}")
+            if shift_row["status"] != "open":
+                raise ValueError(f"Shift {shift_id} is already closed")
+
+            expected_cash = Decimal(str(shift_row["expected_cash"] or 0))
+            cash_difference = (actual_cash_dec - expected_cash).quantize(Decimal("0.01"))
+
+            # Conditional close: only an OPEN shift can be reconciled, so a
+            # concurrent double-reconcile loses the race and fails cleanly.
+            cursor = await conn.execute(
+                "UPDATE shifts SET actual_cash = ?, cash_difference = ?, ended_at = ?, status = 'closed' WHERE id = ? AND status = 'open'",
+                (float(actual_cash_dec), float(cash_difference), _now_iso(), shift_id),
+            )
+            if cursor.rowcount != 1:
+                cursor = await conn.execute(
+                    "SELECT status FROM shifts WHERE id = ?", (shift_id,)
+                )
+                if not await cursor.fetchone():
+                    raise LookupError(f"Shift not found: {shift_id}")
+                raise ValueError(f"Shift {shift_id} is already closed")
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
     discrepancy_threshold = Decimal("10.00")
     flagged = abs(cash_difference) > discrepancy_threshold
@@ -281,6 +361,12 @@ async def get_daily_sales_report(date: str) -> Dict[str, Any]:
     orders and upserted, so payments made during the day show up immediately.
     ``net_revenue`` is subtotal minus loyalty discount (pre-tax earnings).
     """
+    # Validate strictly BEFORE any read/write so a bogus date can never
+    # persist a row via this GET. Normalise to ISO YYYY-MM-DD.
+    try:
+        date = datetime.date.fromisoformat(str(date)).isoformat()
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid date: {date}")
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     async with get_connection() as conn:
         cursor = await conn.execute(
@@ -341,25 +427,28 @@ async def get_daily_sales_report(date: str) -> Dict[str, Any]:
             "top_item_quantity": int(top["qty"] or 0) if top else 0,
         }
 
-        await conn.execute(
-            "INSERT OR REPLACE INTO daily_sales (id, date, gross_revenue, net_revenue, tax_collected, total_orders, avg_basket_size, cash_revenue, card_revenue, mobile_revenue, top_item_id, top_item_quantity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                f"sales-{date}",
-                date,
-                report["gross_revenue"],
-                report["net_revenue"],
-                report["tax_collected"],
-                report["total_orders"],
-                report["avg_basket_size"],
-                report["cash_revenue"],
-                report["card_revenue"],
-                report["mobile_revenue"],
-                report["top_item_id"],
-                report["top_item_quantity"],
-                _now_iso(),
-            ),
-        )
-        await conn.commit()
+        # Cache only today/past snapshots. Future dates are computed live
+        # and returned WITHOUT persisting a (bogus) zero row on a GET.
+        if date <= today:
+            await conn.execute(
+                "INSERT OR REPLACE INTO daily_sales (id, date, gross_revenue, net_revenue, tax_collected, total_orders, avg_basket_size, cash_revenue, card_revenue, mobile_revenue, top_item_id, top_item_quantity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"sales-{date}",
+                    date,
+                    report["gross_revenue"],
+                    report["net_revenue"],
+                    report["tax_collected"],
+                    report["total_orders"],
+                    report["avg_basket_size"],
+                    report["cash_revenue"],
+                    report["card_revenue"],
+                    report["mobile_revenue"],
+                    report["top_item_id"],
+                    report["top_item_quantity"],
+                    _now_iso(),
+                ),
+            )
+            await conn.commit()
 
     return report
 
@@ -443,23 +532,44 @@ async def get_menu_engineering() -> Dict[str, Any]:
 
 async def record_waste(ingredient_id: str, quantity: float, unit: str, reason: str, recorded_by: str) -> Dict[str, Any]:
     waste_id = f"waste-{uuid.uuid4().hex[:8]}"
+    qty = Decimal(str(quantity))
     async with get_connection() as conn:
-        cursor = await conn.execute(
-            "SELECT current_stock FROM inventory WHERE id = ?", (ingredient_id,)
-        )
-        inv_row = await cursor.fetchone()
-        if not inv_row:
-            raise LookupError(f"Inventory item not found: {ingredient_id}")
-        await conn.execute(
-            "INSERT INTO waste_logs (id, ingredient_id, quantity, unit, reason, recorded_by, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (waste_id, ingredient_id, quantity, unit, reason, recorded_by, _now_iso()),
-        )
-        # Wasted stock leaves the shelf, not just the log book.
-        await conn.execute(
-            "UPDATE inventory SET current_stock = current_stock - ? WHERE id = ?",
-            (quantity, ingredient_id),
-        )
-        await conn.commit()
+        try:
+            await _begin_immediate(conn)
+            cursor = await conn.execute(
+                "SELECT current_stock, unit FROM inventory WHERE id = ?", (ingredient_id,)
+            )
+            inv_row = await cursor.fetchone()
+            if not inv_row:
+                raise LookupError(f"Inventory item not found: {ingredient_id}")
+            if qty <= 0:
+                raise ValueError(f"Waste quantity must be greater than 0: {quantity}")
+            if canonicalize_modifier(unit) != canonicalize_modifier(inv_row["unit"] or ""):
+                raise ValueError(
+                    f"Waste unit '{unit}' does not match inventory unit '{inv_row['unit']}' for {ingredient_id}"
+                )
+            if qty > Decimal(str(inv_row["current_stock"] or 0)):
+                raise ValueError(
+                    f"Waste quantity {quantity} exceeds current stock {inv_row['current_stock']} for {ingredient_id}"
+                )
+            await conn.execute(
+                "INSERT INTO waste_logs (id, ingredient_id, quantity, unit, reason, recorded_by, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (waste_id, ingredient_id, quantity, unit, reason, recorded_by, _now_iso()),
+            )
+            # Wasted stock leaves the shelf, not just the log book. The
+            # stock guard makes the decrement conditional/atomic.
+            cursor = await conn.execute(
+                "UPDATE inventory SET current_stock = current_stock - ? WHERE id = ? AND current_stock >= ?",
+                (quantity, ingredient_id, quantity),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Waste quantity {quantity} exceeds current stock for {ingredient_id}"
+                )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
     return {"waste_id": waste_id, "ingredient_id": ingredient_id, "quantity": quantity, "unit": unit}
 
 
@@ -569,7 +679,18 @@ async def get_forecast(days: int = 7) -> Dict[str, Any]:
         rows = await cursor.fetchall()
     
     if not rows:
-        return {"forecast": [], "method": "no_data"}
+        # Full zero-shaped payload matching ForecastOut (previously this
+        # returned only {forecast, method} and 500'd on validation).
+        return {
+            "forecast": [
+                {"date_offset": i + 1, "predicted_revenue": 0.0, "predicted_orders": 0.0}
+                for i in range(days)
+            ],
+            "method": "no_data",
+            "based_on_days": 0,
+            "avg_daily_revenue": 0.0,
+            "avg_daily_orders": 0.0,
+        }
     
     revenues = [float(row["daily_revenue"] or 0) for row in rows]
     orders = [float(row["daily_orders"] or 0) for row in rows]
@@ -607,69 +728,89 @@ async def record_payment(order_id: str, payment_method: str, shift_id: Optional[
     if payment_method not in PAYMENT_METHODS:
         raise ValueError(f"Invalid payment method: {payment_method}")
 
+    total = Decimal("0")
+    points_earned = 0
+    reward_points = None
+    banked_shift_id = None
     async with get_connection() as conn:
-        cursor = await conn.execute(
-            "SELECT id, customer_id, total, payment_status FROM orders WHERE id = ?",
-            (order_id,),
-        )
-        order = await cursor.fetchone()
-        if not order:
-            raise LookupError(f"Order not found: {order_id}")
-        if order["payment_status"] == "paid":
-            raise ValueError(f"Order {order_id} is already paid")
-
-        total = Decimal(str(order["total"] or 0))
-
-        # Resolve the cash drawer BEFORE mutating anything, so a bad
-        # shift_id fails cleanly with the order still pending.
-        banked_shift_id = None
-        if payment_method == "cash":
-            if shift_id:
-                cursor = await conn.execute(
-                    "SELECT id FROM shifts WHERE id = ? AND status = 'open'",
-                    (shift_id,),
-                )
-                shift_row = await cursor.fetchone()
-                if not shift_row:
-                    raise LookupError(f"Open shift not found: {shift_id}")
-                banked_shift_id = shift_id
-            else:
-                cursor = await conn.execute(
-                    "SELECT id FROM shifts WHERE status = 'open'"
-                )
-                open_shifts = await cursor.fetchall()
-                if len(open_shifts) == 1:
-                    banked_shift_id = open_shifts[0]["id"]
-                # With zero or several open shifts we do not guess a drawer:
-                # the payment is recorded but banked nowhere (shift_id=None).
-
-        await conn.execute(
-            "UPDATE orders SET payment_status = 'paid', payment_method = ? WHERE id = ?",
-            (payment_method, order_id),
-        )
-
-        points_earned = 0
-        reward_points = None
-        if order["customer_id"]:
-            points_earned = int(total)
-            await conn.execute(
-                "UPDATE customers SET reward_points = reward_points + ? WHERE id = ?",
-                (points_earned, order["customer_id"]),
-            )
+        try:
+            await _begin_immediate(conn)
             cursor = await conn.execute(
-                "SELECT reward_points FROM customers WHERE id = ?",
-                (order["customer_id"],),
+                "SELECT id, customer_id, total, payment_status FROM orders WHERE id = ?",
+                (order_id,),
             )
-            row = await cursor.fetchone()
-            reward_points = row["reward_points"] if row else None
+            order = await cursor.fetchone()
+            if not order:
+                raise LookupError(f"Order not found: {order_id}")
+            if order["payment_status"] == "paid":
+                raise ValueError(f"Order {order_id} is already paid")
 
-        if banked_shift_id:
-            await conn.execute(
-                "UPDATE shifts SET expected_cash = expected_cash + ? WHERE id = ?",
-                (float(total), banked_shift_id),
+            total = Decimal(str(order["total"] or 0))
+            customer_id = order["customer_id"]
+
+            # Resolve the cash drawer BEFORE mutating anything, so a bad
+            # shift_id fails cleanly with the order still pending.
+            if payment_method == "cash":
+                if shift_id:
+                    cursor = await conn.execute(
+                        "SELECT id FROM shifts WHERE id = ? AND status = 'open'",
+                        (shift_id,),
+                    )
+                    shift_row = await cursor.fetchone()
+                    if not shift_row:
+                        raise LookupError(f"Open shift not found: {shift_id}")
+                    banked_shift_id = shift_id
+                else:
+                    cursor = await conn.execute(
+                        "SELECT id FROM shifts WHERE status = 'open'"
+                    )
+                    open_shifts = await cursor.fetchall()
+                    if len(open_shifts) == 1:
+                        banked_shift_id = open_shifts[0]["id"]
+                    # With zero or several open shifts we do not guess a drawer:
+                    # the payment is recorded but banked nowhere (shift_id=None).
+
+            # Atomic check-and-pay: the conditional UPDATE only succeeds for
+            # the caller that flips the order out of its unpaid state. A
+            # concurrent double-pay loses (rowcount 0) and fails cleanly
+            # BEFORE any points/shift banking below can happen.
+            cursor = await conn.execute(
+                "UPDATE orders SET payment_status = 'paid', payment_method = ? "
+                "WHERE id = ? AND COALESCE(payment_status, '') <> 'paid'",
+                (payment_method, order_id),
             )
+            if cursor.rowcount != 1:
+                cursor = await conn.execute(
+                    "SELECT payment_status FROM orders WHERE id = ?", (order_id,)
+                )
+                current = await cursor.fetchone()
+                if not current:
+                    raise LookupError(f"Order not found: {order_id}")
+                raise ValueError(f"Order {order_id} is already paid")
 
-        await conn.commit()
+            if customer_id:
+                points_earned = int(total)
+                await conn.execute(
+                    "UPDATE customers SET reward_points = reward_points + ? WHERE id = ?",
+                    (points_earned, customer_id),
+                )
+                cursor = await conn.execute(
+                    "SELECT reward_points FROM customers WHERE id = ?",
+                    (customer_id,),
+                )
+                row = await cursor.fetchone()
+                reward_points = row["reward_points"] if row else None
+
+            if banked_shift_id:
+                await conn.execute(
+                    "UPDATE shifts SET expected_cash = expected_cash + ? WHERE id = ?",
+                    (float(total), banked_shift_id),
+                )
+
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
     return {
         "order_id": order_id,
@@ -693,6 +834,17 @@ async def delete_order(order_id: str) -> None:
 
 KDS_ACTIVE_STATUSES = ("dispatched", "acknowledged", "in_progress")
 KDS_STATUSES = KDS_ACTIVE_STATUSES + ("completed",)
+
+# Legal forward flow: dispatched -> acknowledged -> in_progress -> completed.
+# Same-state transitions are idempotent (always allowed); anything else
+# (skipping a stage or going backwards) is rejected.
+KDS_TRANSITIONS: Dict[str, Any] = {
+    "pending": {"pending", "dispatched"},
+    "dispatched": {"dispatched", "acknowledged"},
+    "acknowledged": {"acknowledged", "in_progress"},
+    "in_progress": {"in_progress", "completed"},
+    "completed": {"completed"},
+}
 
 
 async def get_kds_orders(status: Optional[str] = None, include_completed: bool = False) -> Dict[str, Any]:
@@ -729,12 +881,30 @@ async def update_kds_status(kds_id: str, status: str) -> Dict[str, Any]:
         raise ValueError(f"Invalid KDS status: {status}")
 
     async with get_connection() as conn:
-        cursor = await conn.execute("SELECT status FROM kds_orders WHERE id = ?", (kds_id,))
-        row = await cursor.fetchone()
-        if not row:
-            raise ValueError(f"KDS order not found: {kds_id}")
-        await conn.execute("UPDATE kds_orders SET status = ? WHERE id = ?", (status, kds_id))
-        await conn.commit()
+        try:
+            await _begin_immediate(conn)
+            cursor = await conn.execute("SELECT status FROM kds_orders WHERE id = ?", (kds_id,))
+            row = await cursor.fetchone()
+            if not row:
+                raise LookupError(f"KDS order not found: {kds_id}")
+            current = row["status"]
+            if status not in KDS_TRANSITIONS.get(current, set()):
+                raise ValueError(
+                    f"Invalid KDS status transition: {current} -> {status}"
+                )
+            # Conditional on the observed current status (race-safe).
+            cursor = await conn.execute(
+                "UPDATE kds_orders SET status = ? WHERE id = ? AND status = ?",
+                (status, kds_id, current),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Invalid KDS status transition: {current} -> {status}"
+                )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
     await kds_bus.publish({"type": "status_changed", "kds_id": kds_id, "status": status})
     return {"kds_id": kds_id, "status": status}

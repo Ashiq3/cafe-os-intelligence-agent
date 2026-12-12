@@ -1,3 +1,4 @@
+import asyncio
 import aiosqlite
 import os
 from contextlib import asynccontextmanager
@@ -156,6 +157,28 @@ async def init_db() -> None:
         await conn.commit()
     finally:
         await conn.close()
+
+
+_init_lock = asyncio.Lock()
+
+
+async def ensure_initialized(app=None) -> None:
+    """Idempotently create schema + seed data exactly once per process.
+
+    Guarded by a lock so concurrent cold-start requests cannot race the
+    initialisation, and records readiness on ``app.state._db_ready`` (when an
+    app is supplied) so the lazy-init middleware path and the lifespan path
+    share the same flag.
+    """
+    if app is not None and getattr(app.state, "_db_ready", False):
+        return
+    async with _init_lock:
+        if app is not None and getattr(app.state, "_db_ready", False):
+            return
+        await init_db()
+        await seed_sample_data()
+        if app is not None:
+            app.state._db_ready = True
 
 
 @asynccontextmanager
@@ -328,9 +351,7 @@ async def seed_demo_orders() -> None:
         await conn.commit()
 
 @asynccontextmanager
-
 async def db_lifespan(app) -> AsyncGenerator[None, None]:
-    await init_db()
-    await seed_sample_data()
+    await ensure_initialized(app)
 
     yield
