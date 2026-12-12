@@ -492,6 +492,7 @@
     </div>
   </div>
 
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const DEFAULT_BASE = window.location.origin;
@@ -521,6 +522,7 @@ async function api(path, opts = {}) {
 
 function toast(msg, type = 'success') {
   const t = document.getElementById('toast');
+  if (!t) return;
   t.textContent = msg;
   t.className = 'toast show ' + type;
   setTimeout(() => t.className = 'toast', 3000);

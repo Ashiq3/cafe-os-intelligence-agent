@@ -796,3 +796,15 @@ async def test_list_orders_endpoint(client: AsyncClient):
     assert len({o["order_id"] for o in data}) == 3
     for order in data:
         assert "total" in order and "payment_status" in order and "customer" in order
+
+
+@pytest.mark.asyncio
+async def test_dashboard_html_bootstraps(client: AsyncClient):
+    """Dashboard page must boot cleanly: toast element + loadAll defined."""
+    resp = await client.get("/dashboard")
+    assert resp.status_code == 200
+    html = resp.text
+    assert 'id="toast"' in html
+    assert "function loadAll()" in html
+    assert "function loadDashboard()" in html
+    assert 'id="recentOrders"' in html
