@@ -274,42 +274,49 @@ async def get_shifts(status: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 async def get_daily_sales_report(date: str) -> Dict[str, Any]:
+    """Daily sales from PAID orders.
+
+    A cached snapshot row is only trusted for past dates (e.g. the seeded
+    historical day). For today the report is always recomputed from live
+    orders and upserted, so payments made during the day show up immediately.
+    ``net_revenue`` is subtotal minus loyalty discount (pre-tax earnings).
+    """
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     async with get_connection() as conn:
         cursor = await conn.execute(
             "SELECT * FROM daily_sales WHERE date = ?",
             (date,),
         )
         row = await cursor.fetchone()
-
-        if row:
+        if row and date != today:
             return dict(row)
 
         cursor = await conn.execute(
-            "SELECT SUM(total) as gross, SUM(subtotal) as net, SUM(tax) as tax, COUNT(*) as orders, AVG(total) as avg_basket FROM orders WHERE date(created_at) = ?",
+            "SELECT SUM(total) as gross, SUM(subtotal - COALESCE(discount, 0)) as net, SUM(tax) as tax, COUNT(*) as orders, AVG(total) as avg_basket FROM orders WHERE date(created_at) = ? AND payment_status = 'paid'",
             (date,),
         )
         agg = await cursor.fetchone()
 
         cursor = await conn.execute(
-            "SELECT SUM(total) as cash FROM orders WHERE date(created_at) = ? AND payment_method = 'cash'",
+            "SELECT SUM(total) as cash FROM orders WHERE date(created_at) = ? AND payment_status = 'paid' AND payment_method = 'cash'",
             (date,),
         )
         cash = await cursor.fetchone()
 
         cursor = await conn.execute(
-            "SELECT SUM(total) as card FROM orders WHERE date(created_at) = ? AND payment_method = 'card'",
+            "SELECT SUM(total) as card FROM orders WHERE date(created_at) = ? AND payment_status = 'paid' AND payment_method = 'card'",
             (date,),
         )
         card = await cursor.fetchone()
 
         cursor = await conn.execute(
-            "SELECT SUM(total) as mobile FROM orders WHERE date(created_at) = ? AND payment_method = 'mobile'",
+            "SELECT SUM(total) as mobile FROM orders WHERE date(created_at) = ? AND payment_status = 'paid' AND payment_method = 'mobile'",
             (date,),
         )
         mobile = await cursor.fetchone()
 
         cursor = await conn.execute(
-            "SELECT oi.menu_item_id, SUM(oi.quantity) as qty FROM order_items oi JOIN orders o ON oi.order_id = o.id WHERE date(o.created_at) = ? GROUP BY oi.menu_item_id ORDER BY qty DESC LIMIT 1",
+            "SELECT oi.menu_item_id, SUM(oi.quantity) as qty FROM order_items oi JOIN orders o ON oi.order_id = o.id WHERE date(o.created_at) = ? AND o.payment_status = 'paid' GROUP BY oi.menu_item_id ORDER BY qty DESC LIMIT 1",
             (date,),
         )
         top = await cursor.fetchone()
@@ -330,15 +337,14 @@ async def get_daily_sales_report(date: str) -> Dict[str, Any]:
             "cash_revenue": round(float(cash["cash"] or 0), 2),
             "card_revenue": round(float(card["card"] or 0), 2),
             "mobile_revenue": round(float(mobile["mobile"] or 0), 2),
-        "top_item_id": top["menu_item_id"] if top else None,
-        "top_item_quantity": int(top["qty"] or 0) if top else 0,
+            "top_item_id": top["menu_item_id"] if top else None,
+            "top_item_quantity": int(top["qty"] or 0) if top else 0,
         }
 
-        report_id = f"sales-{uuid.uuid4().hex[:8]}"
         await conn.execute(
-            "INSERT INTO daily_sales (id, date, gross_revenue, net_revenue, tax_collected, total_orders, avg_basket_size, cash_revenue, card_revenue, mobile_revenue, top_item_id, top_item_quantity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO daily_sales (id, date, gross_revenue, net_revenue, tax_collected, total_orders, avg_basket_size, cash_revenue, card_revenue, mobile_revenue, top_item_id, top_item_quantity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                report_id,
+                f"sales-{date}",
                 date,
                 report["gross_revenue"],
                 report["net_revenue"],
@@ -356,7 +362,6 @@ async def get_daily_sales_report(date: str) -> Dict[str, Any]:
         await conn.commit()
 
     return report
-
 
 async def get_menu_engineering() -> Dict[str, Any]:
     menu_items = []
@@ -397,17 +402,27 @@ async def get_menu_engineering() -> Dict[str, Any]:
                 "margin_percent": round((float(profit_margin) / float(selling)) * 100, 1) if selling > 0 else 0.0,
             })
 
+    # Real popularity: total quantity sold per menu item across all orders.
+    volumes: Dict[str, int] = {}
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT menu_item_id, SUM(quantity) as qty FROM order_items GROUP BY menu_item_id"
+        )
+        for row in await cursor.fetchall():
+            volumes[row["menu_item_id"]] = int(row["qty"] or 0)
+
     stars = []
     puzzles = []
     plowhorses = []
     dogs = []
 
     for item in menu_items:
-        if item["profit_margin"] >= 2.0 and item.get("_volume", 50) >= 30:
+        volume = volumes.get(item["menu_item_id"], 0)
+        if item["profit_margin"] >= 2.0 and volume >= 30:
             stars.append(item)
-        elif item["profit_margin"] >= 2.0 and item.get("_volume", 0) < 30:
+        elif item["profit_margin"] >= 2.0:
             puzzles.append(item)
-        elif item["profit_margin"] < 2.0 and item.get("_volume", 0) >= 30:
+        elif volume >= 30:
             plowhorses.append(item)
         else:
             dogs.append(item)
@@ -429,9 +444,20 @@ async def get_menu_engineering() -> Dict[str, Any]:
 async def record_waste(ingredient_id: str, quantity: float, unit: str, reason: str, recorded_by: str) -> Dict[str, Any]:
     waste_id = f"waste-{uuid.uuid4().hex[:8]}"
     async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT current_stock FROM inventory WHERE id = ?", (ingredient_id,)
+        )
+        inv_row = await cursor.fetchone()
+        if not inv_row:
+            raise LookupError(f"Inventory item not found: {ingredient_id}")
         await conn.execute(
             "INSERT INTO waste_logs (id, ingredient_id, quantity, unit, reason, recorded_by, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (waste_id, ingredient_id, quantity, unit, reason, recorded_by, _now_iso()),
+        )
+        # Wasted stock leaves the shelf, not just the log book.
+        await conn.execute(
+            "UPDATE inventory SET current_stock = current_stock - ? WHERE id = ?",
+            (quantity, ingredient_id),
         )
         await conn.commit()
     return {"waste_id": waste_id, "ingredient_id": ingredient_id, "quantity": quantity, "unit": unit}
@@ -452,9 +478,15 @@ async def get_waste_analytics(date: Optional[str] = None) -> Dict[str, Any]:
 
         waste_by_ingredient = {row["ingredient_id"]: float(row["total_waste"] or 0) for row in waste_rows}
 
-        cursor = await conn.execute(
-            "SELECT oi.menu_item_id, SUM(oi.quantity) as qty FROM order_items oi JOIN orders o ON oi.order_id = o.id GROUP BY oi.menu_item_id"
-        )
+        if date:
+            cursor = await conn.execute(
+                "SELECT oi.menu_item_id, SUM(oi.quantity) as qty FROM order_items oi JOIN orders o ON oi.order_id = o.id WHERE date(o.created_at) = ? GROUP BY oi.menu_item_id",
+                (date,),
+            )
+        else:
+            cursor = await conn.execute(
+                "SELECT oi.menu_item_id, SUM(oi.quantity) as qty FROM order_items oi JOIN orders o ON oi.order_id = o.id GROUP BY oi.menu_item_id"
+            )
         sales_rows = await cursor.fetchall()
 
         theoretical_consumption = {}
@@ -470,18 +502,20 @@ async def get_waste_analytics(date: Optional[str] = None) -> Dict[str, Any]:
                 ing_id = bom["ingredient_id"]
                 theoretical_consumption[ing_id] = theoretical_consumption.get(ing_id, 0) + float(bom["unit_qty"]) * qty
 
+    # Waste share = wasted / (theoretical use + wasted). Flag ingredients
+    # wasting more than 10% of everything that passed through them,
+    # including ingredients wasted without any matching sales.
     variance = {}
-    for ing_id, theoretical in theoretical_consumption.items():
+    for ing_id in set(theoretical_consumption) | set(waste_by_ingredient):
+        theoretical = theoretical_consumption.get(ing_id, 0)
         actual = waste_by_ingredient.get(ing_id, 0)
-        if theoretical > 0:
-            variance_pct = ((actual - theoretical) / theoretical) * 100
-        else:
-            variance_pct = 0.0
+        denom = theoretical + actual
+        variance_pct = (actual / denom * 100) if denom > 0 else 0.0
         variance[ing_id] = {
             "theoretical": round(theoretical, 2),
             "actual_waste": round(actual, 2),
             "variance_pct": round(variance_pct, 1),
-            "flagged": abs(variance_pct) > 15.0,
+            "flagged": variance_pct > 10.0,
         }
 
     return {
@@ -585,6 +619,30 @@ async def record_payment(order_id: str, payment_method: str, shift_id: Optional[
             raise ValueError(f"Order {order_id} is already paid")
 
         total = Decimal(str(order["total"] or 0))
+
+        # Resolve the cash drawer BEFORE mutating anything, so a bad
+        # shift_id fails cleanly with the order still pending.
+        banked_shift_id = None
+        if payment_method == "cash":
+            if shift_id:
+                cursor = await conn.execute(
+                    "SELECT id FROM shifts WHERE id = ? AND status = 'open'",
+                    (shift_id,),
+                )
+                shift_row = await cursor.fetchone()
+                if not shift_row:
+                    raise LookupError(f"Open shift not found: {shift_id}")
+                banked_shift_id = shift_id
+            else:
+                cursor = await conn.execute(
+                    "SELECT id FROM shifts WHERE status = 'open'"
+                )
+                open_shifts = await cursor.fetchall()
+                if len(open_shifts) == 1:
+                    banked_shift_id = open_shifts[0]["id"]
+                # With zero or several open shifts we do not guess a drawer:
+                # the payment is recorded but banked nowhere (shift_id=None).
+
         await conn.execute(
             "UPDATE orders SET payment_status = 'paid', payment_method = ? WHERE id = ?",
             (payment_method, order_id),
@@ -605,29 +663,11 @@ async def record_payment(order_id: str, payment_method: str, shift_id: Optional[
             row = await cursor.fetchone()
             reward_points = row["reward_points"] if row else None
 
-        banked_shift_id = None
-        if payment_method == "cash":
-            if shift_id:
-                cursor = await conn.execute(
-                    "SELECT id FROM shifts WHERE id = ? AND status = 'open'",
-                    (shift_id,),
-                )
-                shift_row = await cursor.fetchone()
-                if not shift_row:
-                    raise LookupError(f"Open shift not found: {shift_id}")
-                banked_shift_id = shift_id
-            else:
-                cursor = await conn.execute(
-                    "SELECT id FROM shifts WHERE status = 'open'"
-                )
-                open_shifts = await cursor.fetchall()
-                if len(open_shifts) == 1:
-                    banked_shift_id = open_shifts[0]["id"]
-            if banked_shift_id:
-                await conn.execute(
-                    "UPDATE shifts SET expected_cash = expected_cash + ? WHERE id = ?",
-                    (float(total), banked_shift_id),
-                )
+        if banked_shift_id:
+            await conn.execute(
+                "UPDATE shifts SET expected_cash = expected_cash + ? WHERE id = ?",
+                (float(total), banked_shift_id),
+            )
 
         await conn.commit()
 

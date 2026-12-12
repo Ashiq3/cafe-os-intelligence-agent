@@ -623,3 +623,176 @@ async def test_cash_payment_no_autopick_with_multiple_open_shifts(client: AsyncC
     resp = await client.post(f"/api/v1/orders/{order_id}/pay", json={"payment_method": "cash"})
     assert resp.status_code == 200
     assert resp.json()["shift_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the loyalty/daily-sales/waste/menu-engineering fixes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_loyalty_discount_persisted_and_paid_total_matches(client: AsyncClient):
+    """The discounted total is persisted: GET, payment, points and shift all agree."""
+    cust = await client.get("/api/v1/customers/cust-001")
+    points_before = cust.json()["reward_points"]
+
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "L1",
+        "customer_id": "cust-001",
+        "items": [{"menu_item_id": "latte-001", "quantity": 2,
+                   "modifiers": ["oat milk", "extra shot"], "special_instructions": "no whip"}],
+    })
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    # subtotal 11.50 (2 x (4.50 + 0.50 + 0.75)), tax 1.15, loyalty -1.15, total 11.50
+    assert data["subtotal"] == pytest.approx(11.50)
+    assert data["loyalty_discount"] == pytest.approx(1.15)
+    assert data["total"] == pytest.approx(11.50)
+    order_id = data["order_id"]
+
+    got = await client.get(f"/api/v1/orders/{order_id}")
+    assert got.status_code == 200
+    got = got.json()
+    assert got["total"] == pytest.approx(11.50)
+    assert got["loyalty_discount"] == pytest.approx(1.15)
+    assert got["customer"]["id"] == "cust-001"
+    assert got["customer"]["reward_points"] == points_before  # not paid yet
+
+    shift = await client.post("/api/v1/shifts", json={"cashier_id": "cashier-loyalty", "opening_cash": 0})
+    assert shift.status_code == 201
+    shift_id = shift.json()["id"]
+
+    pay = await client.post(f"/api/v1/orders/{order_id}/pay",
+                            json={"payment_method": "cash", "shift_id": shift_id})
+    assert pay.status_code == 200, pay.text
+    pay = pay.json()
+    assert pay["total"] == pytest.approx(11.50)
+    assert pay["points_earned"] == 11
+    assert pay["customer_reward_points"] == points_before + 11
+
+    shifts = (await client.get("/api/v1/shifts", params={"status": "open"})).json()
+    mine = next(s for s in shifts if s["id"] == shift_id)
+    assert mine["expected_cash"] == pytest.approx(11.50)
+
+
+@pytest.mark.asyncio
+async def test_cash_payment_invalid_shift_fails_and_order_stays_pending(client: AsyncClient):
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "L2",
+        "items": [{"menu_item_id": "espresso-001", "quantity": 1, "modifiers": [], "special_instructions": ""}],
+    })
+    order_id = resp.json()["order_id"]
+
+    pay = await client.post(f"/api/v1/orders/{order_id}/pay",
+                            json={"payment_method": "cash", "shift_id": "shift-nope"})
+    assert pay.status_code == 404
+
+    got = (await client.get(f"/api/v1/orders/{order_id}")).json()
+    assert got["payment_status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_daily_sales_today_counts_paid_orders_only(client: AsyncClient):
+    import datetime as _dt
+
+    today = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+    before = (await client.get(f"/api/v1/reports/daily-sales/{today}")).json()
+
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "L3",
+        "items": [{"menu_item_id": "muffin-001", "quantity": 1, "modifiers": [], "special_instructions": ""}],
+    })
+    assert resp.status_code == 200
+    order_id = resp.json()["order_id"]  # muffin 3.50 + tax 0.35 = 3.85
+
+    after_create = (await client.get(f"/api/v1/reports/daily-sales/{today}")).json()
+    assert after_create["gross_revenue"] == pytest.approx(before["gross_revenue"])
+    assert after_create["total_orders"] == before["total_orders"]
+
+    pay = await client.post(f"/api/v1/orders/{order_id}/pay", json={"payment_method": "card"})
+    assert pay.status_code == 200
+
+    after_pay = (await client.get(f"/api/v1/reports/daily-sales/{today}")).json()
+    assert after_pay["gross_revenue"] == pytest.approx(before["gross_revenue"] + 3.85, abs=0.01)
+    assert after_pay["total_orders"] == before["total_orders"] + 1
+
+
+@pytest.mark.asyncio
+async def test_menu_engineering_uses_real_volume(client: AsyncClient):
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "L4",
+        "items": [{"menu_item_id": "latte-001", "quantity": 30, "modifiers": [], "special_instructions": ""}],
+    })
+    assert resp.status_code == 200
+
+    data = (await client.get("/api/v1/reports/menu-engineering")).json()
+    star_ids = [i["menu_item_id"] for i in data["matrix"]["stars"]]
+    assert "latte-001" in star_ids  # margin >= 2.0 and volume >= 30
+
+
+@pytest.mark.asyncio
+async def test_waste_records_stock_deduction_and_analytics_flag(client: AsyncClient):
+    import cafe_os.db as db_module
+    import aiosqlite
+
+    async with aiosqlite.connect(db_module.DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT current_stock FROM inventory WHERE id = 'ing-004'")
+        stock_before = (await cursor.fetchone())["current_stock"]
+
+    resp = await client.post("/api/v1/inventory/waste", json={
+        "ingredient_id": "ing-004", "quantity": 15.0, "unit": "ml",
+        "reason": "regression test", "recorded_by": "tester",
+    })
+    assert resp.status_code == 200, resp.text
+
+    async with aiosqlite.connect(db_module.DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT current_stock FROM inventory WHERE id = 'ing-004'")
+        stock_after = (await cursor.fetchone())["current_stock"]
+    assert stock_after == pytest.approx(stock_before - 15.0)
+
+    bad = await client.post("/api/v1/inventory/waste", json={
+        "ingredient_id": "ing-nope", "quantity": 1.0, "unit": "ml",
+        "reason": "regression test", "recorded_by": "tester",
+    })
+    assert bad.status_code == 404
+
+    data = (await client.get("/api/v1/reports/waste")).json()
+    assert data["waste_by_ingredient"]["ing-004"] >= 15.0
+    # Syrup had ~no theoretical consumption in this DB, so any waste is flagged.
+    assert data["variance"]["ing-004"]["flagged"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_order_without_items_or_text_rejected(client: AsyncClient):
+    resp = await client.post("/api/v1/orders", json={"counter_number": "L5"})
+    assert resp.status_code == 400
+    assert "items or raw_order_text" in resp.json()["detail"]
+
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "L6", "raw_order_text": "one latte please",
+    })
+    assert resp.status_code == 400  # no LLM key in tests -> clear 400, no bogus order
+
+
+@pytest.mark.asyncio
+async def test_demo_seed_totals_include_matched_modifiers(client: AsyncClient):
+    resp = await client.post("/api/v1/demo/seed")
+    assert resp.status_code == 201, resp.text
+    first_id = resp.json()["order_ids"][0]
+
+    got = (await client.get(f"/api/v1/orders/{first_id}")).json()
+    # 2x latte with oat milk (4.50+0.50)*2 = 10.00 + muffin 3.50 = 13.50, tax 1.35
+    assert got["subtotal"] == pytest.approx(13.50)
+    assert got["total"] == pytest.approx(14.85)
+
+
+@pytest.mark.asyncio
+async def test_list_orders_endpoint(client: AsyncClient):
+    resp = await client.get("/api/v1/orders", params={"limit": 3})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert len(data) == 3
+    assert len({o["order_id"] for o in data}) == 3
+    for order in data:
+        assert "total" in order and "payment_status" in order and "customer" in order

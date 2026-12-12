@@ -192,7 +192,7 @@
       </div>
       <div class="form-group">
         <label>Items (JSON)</label>
-        <textarea id="orderItems" rows="4" placeholder='[{"menu_item_id":"latte-001","quantity":2,"modifiers":["oat-milk"],"special_instructions":"extra shot"}]'>[{"menu_item_id":"latte-001","quantity":1}]</textarea>
+        <textarea id="orderItems" rows="4" placeholder='[{"menu_item_id":"latte-001","quantity":2,"modifiers":["oat milk"],"special_instructions":"extra shot"}]'>[{"menu_item_id":"latte-001","quantity":1}]</textarea>
       </div>
       <button onclick="createOrder()">Create Order</button>
       <button class="secondary" onclick="createDemoOrder()" style="margin-left:8px;">🎲 Create Demo Order</button>
@@ -368,7 +368,7 @@
         <tr><td>Valid items (latte-001, etc.)</td><td>Order created, total calculated, KDS dispatched, inventory deducted</td></tr>
         <tr><td>Invalid menu item ID (e.g. "ashiqe-001")</td><td>400 error: "Menu item not found" — order rolled back</td></tr>
         <tr><td>Empty items array</td><td>400 validation error — at least 1 item required</td></tr>
-        <tr><td>Modifier "oat-milk" in items</td><td>Oat milk ingredient deducted instead of regular milk, +$0.50 price delta</td></tr>
+        <tr><td>Modifier "oat milk" in items</td><td>Oat milk ingredient deducted instead of regular milk, +$0.50 price delta</td></tr>
         <tr><td>Special instructions "extra shot"</td><td>Modifier keyword auto-extracted, extra espresso shot added, +$0.75</td></tr>
         <tr><td>Customer with 150 points (cust-001)</td><td>10% loyalty discount applied automatically</td></tr>
         <tr><td>Customer with 50 points (cust-002)</td><td>No discount (needs 100+ points)</td></tr>
@@ -581,6 +581,12 @@ async function loadDashboard() {
     const shifts = await api('/api/v1/shifts?status=open');
     document.getElementById('statShifts').textContent = shifts.length;
   } catch(e) { document.getElementById('statShifts').textContent = '?'; }
+  try {
+    const orders = await api('/api/v1/orders?limit=5');
+    const el = document.getElementById('recentOrders');
+    if (!orders.length) el.innerHTML = '<div class="empty">No orders yet</div>';
+    else el.innerHTML = orders.map(o => `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${o.counter_number}</b> · $${Number(o.total).toFixed(2)} · ${o.payment_status} · KDS: ${o.kds_status}</div>`).join('');
+  } catch(e) {}
 }
 
 // Orders
@@ -813,13 +819,13 @@ const wfSteps = [
   { icon: '🧾', title: 'POS Order Created', desc: 'Staff enters order: 2x Latte (oat milk, extra shot) + 1x Muffin', result: 'POST /api/v1/orders → order_id created' },
   { icon: '👤', title: 'Customer Lookup', desc: 'LangGraph checks customer ID — Alice has 150 points → 10% loyalty discount applied', result: 'loyalty_discount: 1.50' },
   { icon: '✅', title: 'Modifier Validation', desc: 'Oat milk → oat milk ingredient (250ml, +$0.50), Extra shot → espresso (1 shot, +$0.75). Special instructions parsed.', result: 'matched: [oat milk, extra shot], unmatched: []' },
-  { icon: '🧮', title: 'Calculate Totals', desc: 'Subtotal $10.25 + tax $1.03 - discount $1.50 = Total $9.78', result: 'subtotal: 10.25, tax: 1.03, total: 9.78' },
+  { icon: '🧮', title: 'Calculate Totals', desc: 'Subtotal $15.00 + tax $1.50 - discount $1.50 = Total $15.00', result: 'subtotal: 15.00, tax: 1.50, total: 15.00' },
   { icon: '👨‍🍳', title: 'KDS Dispatch', desc: 'Ticket pushed to kitchen display via WebSocket — kitchen sees it instantly', result: 'kds_id: kds-xxx, status: dispatched' },
-  { icon: '📦', title: 'Inventory Deduction', desc: 'Milk -500ml, Espresso -3 shots, Muffin base -1pc, Oat milk -250ml deducted from stock', result: 'alerts: [] (all above threshold)' },
-  { icon: '💳', title: 'Payment Processed', desc: 'Customer pays $9.78 cash → order marked paid, 9 loyalty points earned (Alice now has 159)', result: 'payment_status: paid, points_earned: 9' },
-  { icon: '💰', title: 'Shift Banking', desc: 'Cash payment auto-banked to open shift → expected_cash += $9.78', result: 'shift expected_cash updated' },
+  { icon: '📦', title: 'Inventory Deduction', desc: 'Whole milk -500ml, Oat milk -500ml, Espresso -4 shots, Muffin base -1pc deducted from stock', result: 'alerts: [] (all above threshold)' },
+  { icon: '💳', title: 'Payment Processed', desc: 'Customer pays $15.00 cash → order marked paid, 15 loyalty points earned (Alice now has 165)', result: 'payment_status: paid, points_earned: 15' },
+  { icon: '💰', title: 'Shift Banking', desc: 'Cash payment auto-banked to open shift → expected_cash += $15.00', result: 'shift expected_cash updated' },
   { icon: '🍳', title: 'Kitchen Prepares', desc: 'Kitchen acknowledges → starts cooking → marks complete. KDS status: dispatched → acknowledged → in_progress → completed', result: 'KDS status: completed' },
-  { icon: '📊', title: 'Reports Updated', desc: 'Daily sales, menu engineering, waste analytics, forecast — all reflect this order', result: 'Daily sales: +$9.78 revenue, +1 order' },
+  { icon: '📊', title: 'Reports Updated', desc: 'Daily sales, menu engineering, waste analytics, forecast — all reflect this order', result: 'Daily sales: +$15.00 revenue, +1 order' },
 ];
 
 let wfTimer = null;
@@ -883,6 +889,19 @@ function resetWorkflow() {
   renderWorkflow();
   const btn = document.getElementById('wfPlayBtn');
   if (btn) { btn.textContent = '▶ Play Workflow'; btn.disabled = false; }
+}
+
+// Load every section (used at boot and after API key/base changes)
+function loadAll() {
+  loadDashboard();
+  loadMenu();
+  loadInventory();
+  loadShifts();
+  loadDailySales();
+  loadForecast();
+  loadMenuEngineering();
+  loadWaste();
+  loadBranchCompare();
 }
 
 // Boot

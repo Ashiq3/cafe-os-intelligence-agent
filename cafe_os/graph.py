@@ -4,7 +4,8 @@ LangGraph graph definition for Cafe OS Intelligence Agent.
 Sequential 5-node flow:
   parse_order → validate_modifiers → calculate_totals → dispatch_kds → deduct_inventory
 
-State persistence via MemorySaver (SQLiteSaver planned for production).
+State persistence via the checkpointer installed by the app lifespan
+(SQLite-backed in production, in-memory fallback for tests/scripts).
 Optional LLM-backed natural language parsing via OpenRouter.
 """
 
@@ -186,18 +187,24 @@ async def calculate_totals_node(state: OrderState) -> OrderState:
                 item_total += mod["price_delta"] * Decimal(str(row["quantity"]))
         subtotal += item_total
 
-    discount = Decimal(str(state.get("loyalty_discount") or 0))
+    # Loyalty: >= 100 points earns 10% off the subtotal. Computed here, once,
+    # so the discounted total is what gets persisted and later paid/banked.
+    if state.get("loyalty_points_threshold") and state["loyalty_points_threshold"] >= 100:
+        discount = (subtotal * Decimal("0.10")).quantize(Decimal("0.01"))
+    else:
+        discount = Decimal(str(state.get("loyalty_discount") or 0))
+    state["loyalty_discount"] = float(discount)
     totals = await calculate_totals(subtotal=subtotal, discount=discount)
 
     state["subtotal"] = totals["subtotal"]
     state["tax"] = totals["tax"]
     state["total"] = totals["total"]
 
-    # Persist totals back to orders table
+    # Persist totals (including the discount) back to the orders table
     async with get_connection() as db:
         await db.execute(
-            "UPDATE orders SET subtotal = ?, tax = ?, total = ? WHERE id = ?",
-            (state["subtotal"], state["tax"], state["total"], order_id),
+            "UPDATE orders SET subtotal = ?, tax = ?, total = ?, discount = ? WHERE id = ?",
+            (state["subtotal"], state["tax"], state["total"], float(discount), order_id),
         )
         await db.commit()
 
@@ -430,17 +437,8 @@ async def run_order(order_payload: Dict[str, Any], use_llm: bool = False) -> Dic
     config = {"configurable": {"thread_id": initial_state.get("order_id") or uuid.uuid4().hex}}
     final_state = await app.ainvoke(initial_state, config=config)
 
-    # Calculate loyalty discount if points threshold met
-    loyalty_discount = Decimal("0")
-    if final_state.get("customer") and final_state.get("loyalty_points_threshold"):
-        points = final_state["loyalty_points_threshold"]
-        subtotal = Decimal(str(final_state.get("subtotal") or 0))
-        if points >= 100:
-            loyalty_discount = (subtotal * Decimal("0.10")).quantize(Decimal("0.01"))
-            final_state["loyalty_discount"] = float(loyalty_discount)
-            final_state["total"] = float(
-                (Decimal(str(final_state.get("total") or 0)) - loyalty_discount).quantize(Decimal("0.01"))
-            )
+    # Loyalty discount is applied and persisted in calculate_totals_node,
+    # so final_state totals already reflect it — do not adjust them again here.
 
     # Build strict POS response schema
     response = {

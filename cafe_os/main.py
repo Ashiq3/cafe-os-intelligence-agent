@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 import cafe_os.db as db
 from cafe_os import kds_bus
 from cafe_os.db import db_lifespan, get_connection
-from cafe_os.graph import run_order, set_checkpointer
+from cafe_os.graph import OPENROUTER_API_KEY, run_order, set_checkpointer
 from cafe_os.tools import (
     delete_order,
     get_branch_comparison,
@@ -59,7 +59,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Cafe OS Intelligence Agent",
-    description="POS intelligence layer — MVP",
+    description="POS backend with order intelligence, kitchen display, payments and reports",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -142,7 +142,7 @@ class OrderIn(BaseModel):
     counter_number: str
     table_number: Optional[str] = None
     customer_id: Optional[str] = None
-    items: List[OrderItemIn]
+    items: List[OrderItemIn] = Field(default_factory=list)
     payment_method: Optional[str] = None
     raw_order_text: Optional[str] = None
 
@@ -318,7 +318,15 @@ async def create_order_endpoint(payload: OrderIn):
     partially-created order row and returns 400 instead of a 500.
     """
     order_payload = payload.model_dump(by_alias=False)
-    result = await run_order(order_payload)
+    use_llm = bool(payload.raw_order_text and not payload.items)
+    if not payload.items and not payload.raw_order_text:
+        raise HTTPException(status_code=400, detail="items or raw_order_text is required")
+    if use_llm and not OPENROUTER_API_KEY:
+        raise HTTPException(
+            status_code=400,
+            detail="raw_order_text ordering requires OPENROUTER_API_KEY; send structured items instead",
+        )
+    result = await run_order(order_payload, use_llm=use_llm)
     if result.get("error"):
         if result.get("order_id"):
             await delete_order(result["order_id"])
@@ -331,11 +339,11 @@ async def seed_demo_endpoint():
     """Generate demo orders with KDS tickets for dashboard display."""
     import uuid, datetime, json
     demos = [
-        ("C1", "T1", "cust-001", [("latte-001", 2, ["oat-milk"], "extra shot"), ("muffin-001", 1, [], "")]),
+        ("C1", "T1", "cust-001", [("latte-001", 2, ["oat milk"], "extra shot"), ("muffin-001", 1, [], "")]),
         ("C2", "T3", None, [("cappuccino-001", 1, [], "no whip"), ("espresso-001", 2, ["extra shot"], "")]),
         ("C3", None, "cust-002", [("latte-001", 1, [], ""), ("muffin-001", 2, [], "warm")]),
         ("C1", "T2", None, [("espresso-001", 3, [], ""), ("cappuccino-001", 1, ["oat milk"], "")]),
-        ("C4", "T5", None, [("muffin-001", 1, [], ""), ("latte-001", 1, ["oat-milk", "extra shot"], "decaf")]),
+        ("C4", "T5", None, [("muffin-001", 1, [], ""), ("latte-001", 1, ["oat milk", "extra shot"], "decaf")]),
     ]
     created = []
     async with get_connection() as conn:
@@ -384,12 +392,8 @@ async def seed_demo_endpoint():
 @app.post("/api/v1/demo/full", status_code=201)
 async def full_demo_endpoint():
     """Run a fully end-to-end demo: shift, orders, KDS, payments, waste, reconciliation."""
-    import uuid, datetime, json, random
-    from decimal import Decimal
     from cafe_os.tools import (
-        create_order, add_order_item, get_menu_item, lookup_modifiers,
-        calculate_totals, dispatch_kds, deduct_inventory, record_payment,
-        open_shift, reconcile_shift, record_waste, update_kds_status,
+        record_payment, open_shift, reconcile_shift, record_waste, update_kds_status,
     )
 
     results = {"shifts": [], "orders": [], "payments": [], "kds_updates": [], "waste": []}
@@ -400,53 +404,44 @@ async def full_demo_endpoint():
 
     # 2. Demo orders
     demos = [
-        ("C1", "T1", "cust-001", [("latte-001", 2, ["oat-milk"], "extra shot"), ("muffin-001", 1, [], "")], "cash"),
+        ("C1", "T1", "cust-001", [("latte-001", 2, ["oat milk"], "extra shot"), ("muffin-001", 1, [], "")], "cash"),
         ("C2", "T3", None, [("cappuccino-001", 1, [], "no whip"), ("espresso-001", 2, ["extra shot"], "")], "card"),
         ("C3", None, "cust-002", [("latte-001", 1, [], ""), ("muffin-001", 2, [], "warm")], "mobile"),
         ("C1", "T2", None, [("espresso-001", 3, [], ""), ("cappuccino-001", 1, ["oat milk"], "")], "cash"),
-        ("C4", "T5", None, [("muffin-001", 1, [], ""), ("latte-001", 1, ["oat-milk", "extra shot"], "decaf")], "card"),
+        ("C4", "T5", None, [("muffin-001", 1, [], ""), ("latte-001", 1, ["oat milk", "extra shot"], "decaf")], "card"),
         ("C2", "T4", "cust-001", [("latte-001", 1, [], "iced"), ("espresso-001", 1, [], "")], "cash"),
     ]
 
     kds_ids = []
     order_ids = []
     for counter, table, cust, items, pay_method in demos:
-        # Create order
-        order = await create_order(counter, table, cust)
-        order_id = order["order_id"]
+        # Single order path: the same LangGraph flow as POST /orders
+        # (modifiers, totals + loyalty discount, KDS dispatch, inventory).
+        result = await run_order({
+            "counter_number": counter,
+            "table_number": table,
+            "customer_id": cust,
+            "items": [
+                {"menu_item_id": menu_id, "quantity": qty, "modifiers": mods,
+                 "special_instructions": special}
+                for menu_id, qty, mods, special in items
+            ],
+        })
+        if result.get("error"):
+            raise RuntimeError(f"demo order failed: {result['error']}")
+        order_id = result["order_id"]
         order_ids.append(order_id)
 
-        # Add items
-        subtotal = Decimal("0")
-        for menu_id, qty, mods, special in items:
-            menu = await get_menu_item(menu_id)
-            unit_price = Decimal(str(menu["menu_item"]["selling_price"]))
-            extracted = await __import__("cafe_os.tools", fromlist=["extract_modifier_keywords"]).extract_modifier_keywords(special)
-            merged = list(dict.fromkeys(mods + extracted))
-            await add_order_item(order_id, menu_id, qty, unit_price, merged, special)
-            item_total = unit_price * qty
-            if merged:
-                lookup = await lookup_modifiers(merged)
-                for mod in lookup.get("matched", []):
-                    item_total += mod["price_delta"] * qty
-            subtotal += item_total
-
-        # Calculate totals
-        totals = await calculate_totals(subtotal=subtotal)
         async with get_connection() as conn:
-            await conn.execute("UPDATE orders SET subtotal=?, tax=?, total=? WHERE id=?",
-                               (totals["subtotal"], totals["tax"], totals["total"], order_id))
-            await conn.commit()
-
-        # Dispatch KDS
-        kds = await dispatch_kds(order_id)
-        kds_id = kds["kds_id"] if isinstance(kds, dict) else kds.get("kds_id")
+            cursor = await conn.execute(
+                "SELECT id FROM kds_orders WHERE order_id = ? ORDER BY dispatched_at DESC LIMIT 1",
+                (order_id,),
+            )
+            kds_row = await cursor.fetchone()
+        kds_id = kds_row["id"] if kds_row else None
         kds_ids.append(kds_id)
 
-        # Deduct inventory
-        await deduct_inventory(order_id)
-
-        results["orders"].append({"order_id": order_id, "total": totals["total"], "kds_id": kds_id})
+        results["orders"].append({"order_id": order_id, "total": result["total"], "kds_id": kds_id})
 
     # 3. Update KDS statuses (various states)
     statuses = ["acknowledged", "in_progress", "completed", "acknowledged", "in_progress", "dispatched"]
@@ -474,8 +469,13 @@ async def full_demo_endpoint():
         w = await record_waste(ing_id, qty, unit, reason, "demo-staff")
         results["waste"].append(w)
 
-    # 6. Reconcile shift
-    recon = await reconcile_shift(shift["id"], 350.0)
+    # 6. Reconcile shift with its actual expected cash (clean demo close)
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT expected_cash FROM shifts WHERE id = ?", (shift["id"],)
+        )
+        shift_row = await cursor.fetchone()
+    recon = await reconcile_shift(shift["id"], float(shift_row["expected_cash"]))
     results["shifts"].append({"reconciled": recon})
 
     return {
@@ -510,6 +510,79 @@ async def pay_order_endpoint(order_id: str, payload: PayOrderIn):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+async def _order_to_out(order_row) -> OrderOut:
+    """Assemble an OrderOut from an orders row (shared by GET single/list)."""
+    async with get_connection() as db:
+        cursor = await db.execute(
+            "SELECT * FROM order_items WHERE order_id = ?", (order_row["id"],)
+        )
+        item_rows = await cursor.fetchall()
+
+    async with get_connection() as db:
+        cursor = await db.execute(
+            "SELECT status FROM kds_orders WHERE order_id = ? ORDER BY dispatched_at DESC LIMIT 1",
+            (order_row["id"],),
+        )
+        kds_row = await cursor.fetchone()
+
+    items = [
+        {
+            "order_item_id": row["id"],
+            "menu_item_id": row["menu_item_id"],
+            "quantity": row["quantity"],
+            "unit_price": row["unit_price"],
+            "modifiers": json.loads(row["modifiers_json"] or "[]"),
+            "special_instructions": row["special_instructions"],
+        }
+        for row in item_rows
+    ]
+
+    # Real customer + persisted loyalty discount, and current low-stock alerts.
+    customer = None
+    if order_row["customer_id"]:
+        async with get_connection() as db:
+            cursor = await db.execute(
+                "SELECT id, name, phone, reward_points, preferences FROM customers WHERE id = ?",
+                (order_row["customer_id"],),
+            )
+            cust_row = await cursor.fetchone()
+            customer = dict(cust_row) if cust_row else None
+
+    async with get_connection() as db:
+        cursor = await db.execute(
+            "SELECT id FROM inventory WHERE current_stock <= reorder_threshold ORDER BY id"
+        )
+        inventory_alerts = [f"Low stock: {r['id']}" for r in await cursor.fetchall()]
+
+    return OrderOut(
+        order_id=order_row["id"],
+        counter_number=order_row["counter_number"],
+        items=items,
+        subtotal=order_row["subtotal"] or 0,
+        tax=order_row["tax"] or 0,
+        total=order_row["total"] or 0,
+        payment_status=order_row["payment_status"],
+        kds_status=kds_row["status"] if kds_row else "unknown",
+        inventory_alerts=inventory_alerts,
+        customer=customer,
+        loyalty_discount=float(order_row["discount"] or 0),
+        error=None,
+    )
+
+
+@app.get("/api/v1/orders", response_model=List[OrderOut])
+async def list_orders_endpoint(limit: int = 20):
+    """List recent orders newest-first (dashboard recent-orders panel)."""
+    limit = max(1, min(limit, 100))
+    async with get_connection() as db:
+        cursor = await db.execute(
+            "SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT ?",
+            (limit,),
+        )
+        order_rows = await cursor.fetchall()
+    return [await _order_to_out(row) for row in order_rows]
+
+
 @app.get("/api/v1/orders/{order_id}", response_model=OrderOut)
 async def get_order_endpoint(order_id: str):
     """Fetch order status, items, and KDS status by order_id."""
@@ -522,51 +595,7 @@ async def get_order_endpoint(order_id: str):
     if not order_row:
         raise HTTPException(status_code=404, detail="Order not found")
 
-    # Fetch items
-    async with get_connection() as db:
-        cursor = await db.execute(
-            "SELECT * FROM order_items WHERE order_id = ?", (order_id,)
-        )
-        item_rows = await cursor.fetchall()
-
-    # Fetch KDS status
-    async with get_connection() as db:
-        cursor = await db.execute(
-            "SELECT status FROM kds_orders WHERE order_id = ? ORDER BY dispatched_at DESC LIMIT 1",
-            (order_id,),
-        )
-        kds_row = await cursor.fetchone()
-
-    items = []
-    for row in item_rows:
-        items.append(
-            {
-                "order_item_id": row["id"],
-                "menu_item_id": row["menu_item_id"],
-                "quantity": row["quantity"],
-                "unit_price": row["unit_price"],
-                "modifiers": json.loads(row["modifiers_json"] or "[]"),
-                "special_instructions": row["special_instructions"],
-            }
-        )
-
-    kds_status = kds_row["status"] if kds_row else "unknown"
-
-    return OrderOut(
-        order_id=order_row["id"],
-        counter_number=order_row["counter_number"],
-        items=items,
-        subtotal=order_row["subtotal"],
-        tax=order_row["tax"],
-        total=order_row["total"],
-        payment_status=order_row["payment_status"],
-        kds_status=kds_status,
-        inventory_alerts=[],
-        customer=None,
-        loyalty_discount=None,
-        error=None,
-    )
-
+    return await _order_to_out(order_row)
 
 @app.get("/api/v1/menu", response_model=List[MenuItemOut])
 async def list_menu():
@@ -700,6 +729,8 @@ async def record_waste_endpoint(payload: WasteRecordIn):
             recorded_by=payload.recorded_by,
         )
         return WasteRecordOut(**result)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 

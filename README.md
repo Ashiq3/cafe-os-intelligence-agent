@@ -1,6 +1,8 @@
-# Cafe OS Intelligence Agent — MVP
+# Cafe OS Intelligence Agent
 
-LangGraph-backed POS intelligence layer with FastAPI, SQLite, and OpenRouter.
+POS backend with a dashboard: LangGraph-backed order intelligence with
+FastAPI, SQLite, a kitchen-display WebSocket, payments/shifts and sales
+reports, plus optional OpenRouter natural-language order parsing.
 
 ## Local Development
 
@@ -9,6 +11,9 @@ python3 -m pip install -e ".[dev]"
 python3 -m pytest tests/ -v
 uvicorn cafe_os.main:app --reload
 ```
+
+Then open the landing page at `/`, the dashboard at `/dashboard`, and the
+interactive API docs at `/docs`. `GET /healthz` is the liveness probe.
 
 The server initializes the schema and demo seed data on startup. To seed a
 database file manually (e.g. before deploying), run:
@@ -23,9 +28,12 @@ file), so in-flight order graphs survive restarts.
 ## Payments
 
 - `POST /api/v1/orders/{id}/pay` — `{"payment_method": "cash|card|mobile", "shift_id"?}`.
-  Marks the order paid, accrues loyalty points (1 pt per whole currency unit),
-  and adds cash totals to the open shift's `expected_cash` (the given
-  `shift_id`, or the only open shift). Paying twice → 400.
+  Marks the order paid, accrues loyalty points (1 pt per whole currency unit
+  of the amount paid), and adds cash totals to the open shift's
+  `expected_cash` (the given `shift_id`, or the only open shift). Payment
+  totals are the order totals after any loyalty discount. If several shifts
+  are open and no `shift_id` is given, the payment is recorded but not banked
+  to any drawer — pass `shift_id` to bank it correctly. Paying twice → 400.
 
 ## Shifts
 
@@ -102,6 +110,11 @@ Read both with:
 ```bash
 ./scripts/public_url.sh
 ```
+
+## Demo data (dashboard buttons)
+
+- `POST /api/v1/demo/seed` — creates five pending demo orders with KDS tickets for the dashboard.
+- `POST /api/v1/demo/full` — runs the whole flow end-to-end (shift, orders through the normal order graph, KDS updates, payments, waste, reconciliation) and returns a summary.
 
 ## Authentication
 
