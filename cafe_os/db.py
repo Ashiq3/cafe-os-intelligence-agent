@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 import json
 
-DB_PATH = os.environ.get("DB_PATH", "cafe_os.db")
+DB_PATH = os.environ.get("DB_PATH") or ("/tmp/cafe_os.db" if os.environ.get("VERCEL") else "cafe_os.db")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS menu_items (

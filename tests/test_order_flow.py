@@ -808,3 +808,27 @@ async def test_dashboard_html_bootstraps(client: AsyncClient):
     assert "function loadAll()" in html
     assert "function loadDashboard()" in html
     assert 'id="recentOrders"' in html
+
+
+@pytest.mark.asyncio
+async def test_patch_kds_order_status_rest(client: AsyncClient):
+    """REST fallback updates a KDS ticket without WebSocket (dashboard uses this)."""
+    resp = await client.post("/api/v1/orders", json={
+        "counter_number": "K1",
+        "items": [{"menu_item_id": "espresso-001", "quantity": 1, "modifiers": [], "special_instructions": ""}],
+    })
+    assert resp.status_code == 200
+    order_id = resp.json()["order_id"]
+
+    tickets = (await client.get("/api/v1/kds/orders")).json()
+    ticket = next(t for t in tickets if t["order_id"] == order_id)
+
+    patch = await client.patch(f"/api/v1/kds/orders/{ticket['kds_id']}", params={"status": "acknowledged"})
+    assert patch.status_code == 200, patch.text
+    assert patch.json()["status"] == "acknowledged"
+
+    bad = await client.patch(f"/api/v1/kds/orders/{ticket['kds_id']}", params={"status": "bogus"})
+    assert bad.status_code == 400
+
+    missing = await client.patch("/api/v1/kds/orders/kds-nope", params={"status": "acknowledged"})
+    assert missing.status_code == 400

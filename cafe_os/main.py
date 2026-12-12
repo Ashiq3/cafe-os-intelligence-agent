@@ -97,6 +97,12 @@ def _extract_key(request: Request) -> Optional[str]:
 @app.middleware("http")
 async def api_key_guard(request: Request, call_next):
     """Reject unauthenticated calls to the data API when API_KEY is set."""
+    # Serverless runtimes (Vercel) may not run the lifespan startup hook:
+    # lazily initialise the DB on first request. Idempotent after that.
+    if not getattr(request.app.state, "_db_ready", False):
+        await db.init_db()
+        await db.seed_sample_data()
+        request.app.state._db_ready = True
     if request.url.path.startswith("/api/v1") and not _key_matches(_extract_key(request)):
         return JSONResponse(
             status_code=401,
@@ -793,6 +799,15 @@ async def list_kds_orders(status: Optional[str] = None, include_completed: bool 
         return [KdsOrderOut(**order) for order in result["orders"]]
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.patch("/api/v1/kds/orders/{kds_id}")
+async def patch_kds_order_status(kds_id: str, status: str):
+    """REST fallback for clients/environments without WebSocket support."""
+    try:
+        return await update_kds_status(kds_id, status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.websocket("/ws/kds")
